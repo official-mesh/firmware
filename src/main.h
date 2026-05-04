@@ -74,7 +74,7 @@ extern bool isVibrating;
 
 extern int TCPPort; // set by Portduino
 
-// Return a human readable string of the form "Meshtastic_ab13"
+// Return a human readable string of the form "OfficialMesh_ab13"
 const char *getDeviceName();
 
 extern uint32_t timeLastPowered;

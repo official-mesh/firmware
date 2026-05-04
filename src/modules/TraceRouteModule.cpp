@@ -121,6 +121,11 @@ void TraceRouteModule::rebuildResultLines(OLEDDisplay *display)
 
 bool TraceRouteModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_RouteDiscovery *r)
 {
+    // Don't append our node ID to traceroute paths while privacy mode is active —
+    // doing so leaks both our current identity and our position in the mesh topology.
+    if (nodeDB->isPrivacyModeEnabled()) {
+        return true; // drop the packet
+    }
     // We only alter the packet in alterReceivedProtobuf()
     return false; // let it be handled by RoutingModule
 }

@@ -123,11 +123,21 @@ void MeshService::loop()
         if (qs.free != lastQueueStatus.free)
             (void)sendQueueStatusToPhone(qs, 0, 0);
     }
-    if (oldFromNum != fromNum) { // We don't want to generate extra notifies for multiple new packets
+    // Safety net: notifyFromNumChanged() fires the observer directly, but if any
+    // observer returned non-zero we'll catch up here.
+    if (oldFromNum != fromNum) {
         int result = fromNumChanged.notifyObservers(fromNum);
-        if (result == 0) // If any observer returns non-zero, we will try again
+        if (result == 0)
             oldFromNum = fromNum;
     }
+}
+
+void MeshService::notifyFromNumChanged()
+{
+    fromNum++;
+    int result = fromNumChanged.notifyObservers(fromNum);
+    if (result == 0)
+        oldFromNum = fromNum;
 }
 
 /// The radioConfig object just changed, call this to force the hw to change to the new settings
@@ -189,6 +199,13 @@ void MeshService::handleToRadio(meshtastic_MeshPacket &p)
     p.next_hop = NO_NEXT_HOP_PREFERENCE; // We don't let clients assign next_hop to their sent messages
     p.relay_node = NO_RELAY_NODE;        // We don't let clients assign relay_node to their sent messages
 
+    // Block outbound waypoints while privacy mode is active: a waypoint payload contains explicit
+    // GPS coordinates which would leak location regardless of whether GPS is disabled.
+    if (nodeDB->isPrivacyModeEnabled() && p.decoded.portnum == meshtastic_PortNum_WAYPOINT_APP) {
+        LOG_WARN("Blocked outbound waypoint: privacy mode active");
+        return;
+    }
+
     if (p.id == 0)
         p.id = generatePacketId(); // If the phone didn't supply one, then pick one
 
@@ -239,7 +256,7 @@ ErrorCode MeshService::sendQueueStatusToPhone(const meshtastic_QueueStatus &qs, 
     lastQueueStatus = *copied;
 
     res = toPhoneQueueStatusQueue.enqueue(copied, 0);
-    fromNum++;
+    notifyFromNumChanged();
 
     return res ? ERRNO_OK : ERRNO_UNKNOWN;
 }
@@ -303,6 +320,9 @@ bool MeshService::trySendPosition(NodeNum dest, bool wantReplies)
 
 void MeshService::sendToPhone(meshtastic_MeshPacket *p)
 {
+#ifdef DEBUG_PHONE_LATENCY
+    LOG_DEBUG("[phone-lat] sendToPhone portnum=%u t=%u", p->decoded.portnum, (unsigned)millis());
+#endif
     perhapsDecode(p);
 
 #ifdef ARCH_ESP32
@@ -310,7 +330,7 @@ void MeshService::sendToPhone(meshtastic_MeshPacket *p)
     if (moduleConfig.store_forward.enabled && storeForwardModule->isServer() &&
         p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP) {
         releaseToPool(p); // Copy is already stored in StoreForward history
-        fromNum++;        // Notify observers for packet from radio
+        notifyFromNumChanged();
         return;
     }
 #endif
@@ -326,7 +346,7 @@ void MeshService::sendToPhone(meshtastic_MeshPacket *p)
         } else {
             LOG_WARN("ToPhone queue is full, drop packet");
             releaseToPool(p);
-            fromNum++; // Make sure to notify observers in case they are reconnected so they can get the packets
+            notifyFromNumChanged();
             return;
         }
     }
@@ -335,7 +355,7 @@ void MeshService::sendToPhone(meshtastic_MeshPacket *p)
         LOG_CRIT("Failed to queue a packet into toPhoneQueue!");
         abort();
     }
-    fromNum++;
+    notifyFromNumChanged();
 }
 
 void MeshService::sendMqttMessageToClientProxy(meshtastic_MqttClientProxyMessage *m)
@@ -352,7 +372,7 @@ void MeshService::sendMqttMessageToClientProxy(meshtastic_MqttClientProxyMessage
         LOG_CRIT("Failed to queue a packet into toPhoneMqttProxyQueue!");
         abort();
     }
-    fromNum++;
+    notifyFromNumChanged();
 }
 
 void MeshService::sendRoutingErrorResponse(meshtastic_Routing_Error error, const meshtastic_MeshPacket *mp)
@@ -384,7 +404,7 @@ void MeshService::sendClientNotification(meshtastic_ClientNotification *n)
         LOG_CRIT("Failed to queue a notification into toPhoneClientNotificationQueue!");
         abort();
     }
-    fromNum++;
+    notifyFromNumChanged();
 }
 
 meshtastic_NodeInfoLite *MeshService::refreshLocalMeshNode()

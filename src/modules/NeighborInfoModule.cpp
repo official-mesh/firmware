@@ -105,6 +105,13 @@ void NeighborInfoModule::cleanUpNeighbors()
 /* Send neighbor info to the mesh */
 void NeighborInfoModule::sendNeighborInfo(NodeNum dest, bool wantReplies)
 {
+    // Neighbor lists are a stable physical fingerprint that survives identity rotation.
+    // Suppress all outbound neighbor info while privacy mode is active.
+    if (nodeDB->isPrivacyModeEnabled()) {
+        LOG_DEBUG("NeighborInfo: broadcast suppressed — privacy mode active");
+        return;
+    }
+
     meshtastic_NeighborInfo neighborInfo = meshtastic_NeighborInfo_init_zero;
     collectNeighborInfo(&neighborInfo);
     // only send neighbours if we have some to send
@@ -137,6 +144,12 @@ int32_t NeighborInfoModule::runOnce()
 meshtastic_MeshPacket *NeighborInfoModule::allocReply()
 {
     LOG_INFO("NeighborInfoRequested.");
+    // Suppress replies too — responding to a request also leaks the neighbor fingerprint.
+    if (nodeDB->isPrivacyModeEnabled()) {
+        LOG_DEBUG("NeighborInfo: reply suppressed — privacy mode active");
+        ignoreRequest = true;
+        return nullptr;
+    }
     if (lastSentReply && Throttle::isWithinTimespanMs(lastSentReply, 3 * 60 * 1000)) {
         LOG_DEBUG("Skip Neighbors reply since we sent a reply <3min ago");
         ignoreRequest = true; // Mark it as ignored for MeshModule

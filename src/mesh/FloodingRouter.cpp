@@ -1,7 +1,9 @@
 #include "FloodingRouter.h"
+#include "MeshService.h"
 #include "MeshTypes.h"
 #include "NodeDB.h"
 #include "configuration.h"
+#include "modules/HopObfuscationModule.h"
 #include "mesh-pb-constants.h"
 #include "meshUtils.h"
 #include "modules/TextMessageModule.h"
@@ -22,6 +24,9 @@ ErrorCode FloodingRouter::send(meshtastic_MeshPacket *p)
     p->relay_node = nodeDB->getLastByteOfNodeNum(getNodeNum()); // First set the relayer to us
     wasSeenRecently(p);                                         // FIXME, move this to a sniffSent method
 
+    // Hop obfuscation (relay_node randomization) and the hop_start privacy increment are
+    // applied inside Router::send() after it stamps relay_node and hop_start, so they
+    // take effect on the final packet that reaches the radio.
     return Router::send(p);
 }
 
@@ -43,6 +48,21 @@ bool FloodingRouter::shouldFilterReceived(const meshtastic_MeshPacket *p)
     if (seenRecently) {
         printPacket("Ignore dupe incoming msg", p);
         rxDupe++;
+
+        /* If this is a relay echo of one of our own packets, notify the phone app so it can
+           confirm mesh propagation (e.g. for reliability-mode tracking in a bot).
+           Also accept packets sent before the most recent privacy rotation — after
+           rotation getNodeNum() changes but in-flight packets still carry the old
+           from address, so nodeDB->wasRecentlyUs() covers the grace period. */
+        if ((getFrom(p) == getNodeNum() || nodeDB->wasRecentlyUs(getFrom(p))) && service) {
+            meshtastic_MeshPacket *echo = allocForSending();
+            echo->to = getNodeNum();                              // local delivery only
+            echo->decoded.portnum = meshtastic_PortNum_PRIVATE_APP;
+            echo->decoded.request_id = p->id;                    // original packet ID
+            echo->relay_node = p->relay_node;                    // last-byte node ID of the relay
+            service->sendToPhone(echo);
+            LOG_DEBUG("Relay echo: our packet 0x%08x relayed by 0x%x", p->id, p->relay_node);
+        }
 
         /* If the original transmitter is doing retransmissions (hopStart equals hopLimit) for a reliable transmission, e.g., when
         the ACK got lost, we will handle the packet again to make sure it gets an implicit ACK. */

@@ -173,6 +173,10 @@ extern Router *router;
 // FIXME, move this someplace better
 PacketId generatePacketId();
 
+/// Reset the rolling packet ID counter to a new random value.
+/// Call after identity rotation to break sequential-counter correlation.
+void scramblePacketId();
+
 #define BITFIELD_WANT_RESPONSE_SHIFT 1
 #define BITFIELD_OK_TO_MQTT_SHIFT 0
 #define BITFIELD_WANT_RESPONSE_MASK (1 << BITFIELD_WANT_RESPONSE_SHIFT)

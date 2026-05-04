@@ -169,6 +169,31 @@ class NodeDB
     bool keyIsLowEntropy = false;
     bool hasWarned = false;
 
+    /// Seconds added to reported uptime in privacy mode to break correlation.
+    /// Randomized at boot (if privacy active) and on each identity rotation.
+    uint32_t privacyUptimeOffsetSecs = 0;
+
+    /// Previous node number before the last identity rotation (0 if never rotated).
+    NodeNum previousNodeNum = 0;
+
+    /// millis() timestamp of the last identity rotation.
+    uint32_t lastRotationMs = 0;
+
+    uint32_t getPrivacyUptimeOffsetSecs() const { return privacyUptimeOffsetSecs; }
+
+    static constexpr uint8_t PRIVACY_HOP_WEIGHTS_DEFAULT[4] = {5, 65, 22, 8};
+
+    /// Probability weights for apparent hops consumed {0,1,2,3} when obfuscating originated packets.
+    /// Loaded from storage at boot; updated via setPrivacyHopWeights().
+    uint8_t privacyHopWeights[4] = {5, 65, 22, 8};
+
+    static constexpr uint16_t RELAY_ATTRIBUTION_WINDOW_DEFAULT_SECS = 3600; // 1 hour
+
+    /// Window (seconds) for sampling fake relay_node values from recently-heard nodes when
+    /// originating packets in privacy mode. 0 disables. Loaded from storage at boot;
+    /// updated via setRelayAttributionWindowSecs(). See DESIGN_RELAY_ATTRIBUTION.md.
+    uint16_t relayAttributionWindowSecs = RELAY_ATTRIBUTION_WINDOW_DEFAULT_SECS;
+
     /// don't do mesh based algorithm for node id assignment (initially)
     /// instead just store in flash - possibly even in the initial alpha release do this hack
     NodeDB();
@@ -232,6 +257,19 @@ class NodeDB
     /// @return our node ID as a string in the format "!xxxxxxxx"
     std::string getNodeId() const;
 
+    /**
+     * Returns true if *num* was our node number recently (i.e. before the last
+     * privacy identity rotation) and the rotation happened less than
+     * PREVIOUS_NODENUM_GRACE_MS milliseconds ago.
+     *
+     * Used by FloodingRouter to recognise relay echoes of packets that were
+     * sent before the most recent rotation — after rotation getNodeNum()
+     * changes, so the plain == comparison would miss those echoes.
+     */
+    bool wasRecentlyUs(NodeNum num) const;
+
+    static constexpr uint32_t PREVIOUS_NODENUM_GRACE_MS = 10UL * 60UL * 1000UL; // 10 minutes
+
     // @return last byte of a NodeNum, 0xFF if it ended at 0x00
     uint8_t getLastByteOfNodeNum(NodeNum num) { return (uint8_t)((num & 0xFF) ? (num & 0xFF) : 0xFF); }
 
@@ -258,6 +296,87 @@ class NodeDB
         removeNodeByNum(NodeNum nodeNum);
 
     bool factoryReset(bool eraseBleBonds = false);
+
+    /**
+     * Rotate privacy identity at runtime without rebooting.
+     * Generates a new random node ID, owner names, hw_model, and keypair,
+     * updates in-memory state, and broadcasts the new NodeInfo.
+     * Only valid when privacy mode is enabled.
+     * @param requestedNodeNum if non-zero, use this node number instead of generating a random one.
+     *        Values ≤ NUM_RESERVED are rejected and return false.
+     * @param privateKey  optional 32-byte private key to adopt; nullptr → generate a new keypair.
+     * @param publicKey   optional 32-byte public key to adopt; nullptr → generate a new keypair.
+     *        Both privateKey and publicKey must be non-null to use a supplied keypair.
+     *        If either is nullptr (or all-zero) a fresh random keypair is generated instead.
+     * @param requestedHwModel hw_model enum value to set; 0 → generate a random one (1-124).
+     * @param longName  optional display name (up to 39 chars); nullptr/empty → derive from nodeNum.
+     * @param shortName optional short name (up to 4 chars);  nullptr/empty → derive from nodeNum.
+     * @return true if the rotation was performed, false if privacy mode is not active or arguments
+     *         are invalid.
+     */
+    /**
+     * Update the hop-obfuscation weight table and persist it to flash.
+     * @param weights 4-byte array of relative weights for apparent hops consumed {0,1,2,3}.
+     */
+    void setPrivacyHopWeights(const uint8_t weights[4]);
+
+    /// Current relay-attribution sampling window, in seconds. 0 = disabled.
+    uint16_t getRelayAttributionWindowSecs() const { return relayAttributionWindowSecs; }
+
+    /**
+     * Update the relay-attribution sampling window and persist it to flash.
+     * @param secs window in seconds; 0 disables relay_node sampling on originated packets.
+     *             Capped at uint16_t max (~18.2 hours).
+     */
+    void setRelayAttributionWindowSecs(uint16_t secs);
+
+    /**
+     * Sample a low-byte node ID for use as a fake relay_node on an originated packet.
+     * Picks uniformly at random from nodes in NodeDB whose last_heard falls within
+     * relayAttributionWindowSecs, excluding our own current low byte and (during the
+     * post-rotation grace window) the previous identity's low byte.
+     * @return non-zero sampled byte, or 0 if the pool is empty / window disabled.
+     */
+    uint8_t sampleRelayAttributionByte();
+
+    bool rotatePrivacyIdentity(NodeNum requestedNodeNum = 0,
+                               const uint8_t *privateKey = nullptr,
+                               const uint8_t *publicKey = nullptr,
+                               uint8_t requestedHwModel = 0,
+                               const char *longName = nullptr,
+                               const char *shortName = nullptr,
+                               const uint8_t *macAddr = nullptr);
+
+    /**
+     * Returns true if privacy mode is currently enabled on this platform.
+     */
+    bool isPrivacyModeEnabled();
+
+    /**
+     * Returns true if RawRecvModule observation stream is persisted as enabled.
+     */
+    bool isRawRecvEnabled();
+
+    /**
+     * Persist the RawRecvModule observation stream enable flag.
+     */
+    void setRawRecvEnabled(bool enabled);
+
+    /**
+     * Enable privacy mode: backs up the current keypair and marks privacy mode active.
+     * The new randomised identity is generated on the next boot.
+     * Caller is responsible for scheduling a reboot.
+     * @return true if state changed (was disabled), false if already enabled.
+     */
+    bool enablePrivacyMode();
+
+    /**
+     * Disable privacy mode: restores the original keypair and clears privacy state.
+     * Config is saved to disk so the restored keypair survives the reboot.
+     * Caller is responsible for scheduling a reboot.
+     * @return true if state changed (was enabled), false if already disabled.
+     */
+    bool disablePrivacyMode();
 
     LoadFileResult loadProto(const char *filename, size_t protoSize, size_t objSize, const pb_msgdesc_t *fields,
                              void *dest_struct);
@@ -334,6 +453,11 @@ class NodeDB
     uint32_t lastNodeDbSave = 0;    // when we last saved our db to flash
     uint32_t lastBackupAttempt = 0; // when we last tried a backup automatically or manually
     uint32_t lastSort = 0;          // When last sorted the nodeDB
+    // Cache for isPrivacyModeEnabled() — read once on first call, invalidated by
+    // enablePrivacyMode()/disablePrivacyMode().  Hot path: queried twice per outbound
+    // packet on the privacy-mode-aware send path (Router::send + Router::sendAckNak),
+    // plus telemetry / NextHopRouter / MeshService.  -1 = uncached; 0 / 1 = cached value.
+    int8_t cachedPrivacyModeEnabled = -1;
     /// Find a node in our DB, create an empty NodeInfoLite if missing
     meshtastic_NodeInfoLite *getOrCreateMeshNode(NodeNum n);
 

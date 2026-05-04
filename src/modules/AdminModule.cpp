@@ -731,6 +731,12 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
             saveChanges(SEGMENT_NODEDATABASE | SEGMENT_CONFIG, false);
         }
         config.position = c.payload_variant.position;
+        // Privacy mode: GPS must stay off regardless of what the client requested.
+        if (nodeDB->isPrivacyModeEnabled() &&
+            config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED) {
+            LOG_WARN("Blocked gps_mode=ENABLED: privacy mode is active");
+            config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_DISABLED;
+        }
 
         // Save nodedb as well in case we got a fixed position packet
         break;

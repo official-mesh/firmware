@@ -112,6 +112,23 @@ template <typename T> bool LR11x0Interface<T>::init()
         LOG_DEBUG("LR11x0 Device %d, HW %d, FW %d.%d, WiFi %d.%d, GNSS %d.%d", version.device, version.hardware, version.fwMajor,
                   version.fwMinor, version.fwMajorWiFi, version.fwMinorWiFi, version.fwGNSS, version.almanacGNSS);
 
+    // Cache the factory chipEUI (8 bytes from OTP). Read once; never changes
+    // for the life of the chip. Surfaced by HardwareInventoryModule (port 361).
+    // RadioLib's LR11x0::getChipEui() is protected, so issue the GET_CHIP_EUI
+    // opcode directly — same pattern as resetAGC()'s raw CALIBRATE command.
+    {
+        uint8_t eui[RADIOLIB_LR11X0_EUI_LEN];
+        int16_t eRes = module.SPIreadStream(RADIOLIB_LR11X0_CMD_GET_CHIP_EUI, eui, RADIOLIB_LR11X0_EUI_LEN);
+        if (eRes == RADIOLIB_ERR_NONE) {
+            memcpy(cachedChipEui, eui, 8);
+            chipEuiValid = true;
+            LOG_DEBUG("LR11x0 chipEUI %02x%02x%02x%02x%02x%02x%02x%02x", eui[0], eui[1], eui[2], eui[3], eui[4], eui[5], eui[6],
+                      eui[7]);
+        } else {
+            LOG_WARN("LR11x0 GET_CHIP_EUI failed: %d", eRes);
+        }
+    }
+
     LOG_INFO("Frequency set to %f", getFreq());
     LOG_INFO("Bandwidth set to %f", bw);
     LOG_INFO("Power output set to %d", power);
@@ -334,6 +351,164 @@ template <typename T> void LR11x0Interface<T>::resetAGC()
     startReceive();
 }
 #endif
+
+// ---------------- FSK side-channel mode (port 362) ----------------
+//
+// Mirrors SX126xInterface's FSK implementation; only differences are
+// `beginGFSK` instead of `beginFSK`, and `lora.begin` for the LR11x0
+// takes no `useRegulatorLDO` argument. While in FSK mode no LoRa
+// packets flow through the radio.
+
+template <typename T> bool LR11x0Interface<T>::fskBegin(const FskParams &p)
+{
+    setStandby();
+
+    const float br = (float)p.bitrateBps / 1000.0f;
+    const float freqDev = (float)p.freqDevHz / 1000.0f;
+    const float rxBw = (float)p.rxBwHz / 1000.0f;
+    const uint16_t preamble = p.preambleBits;
+
+    // tcxoVoltage on LR11x0 comes from the variant macro / portduino config;
+    // mirror init() — see top of LR11x0Interface::init().
+#if ARCH_PORTDUINO
+    const float tcxoVoltage = (float)portduino_config.dio3_tcxo_voltage / 1000.0f;
+#elif !defined(LR11X0_DIO3_TCXO_VOLTAGE)
+    const float tcxoVoltage = 0;
+#else
+    const float tcxoVoltage = LR11X0_DIO3_TCXO_VOLTAGE;
+#endif
+
+    int16_t err = lora.beginGFSK(br, freqDev, rxBw, preamble, tcxoVoltage);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("LR11x0 beginGFSK %s%d", radioLibErr, err);
+        return false;
+    }
+
+    const float freqMhz = (p.freqHz != 0) ? ((float)p.freqHz / 1000000.0f) : getFreq();
+    err = lora.setFrequency(freqMhz);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("LR11x0 FSK setFrequency %s%d", radioLibErr, err);
+        return false;
+    }
+
+    err = lora.setOutputPower(p.powerDbm);
+    if (err != RADIOLIB_ERR_NONE)
+        LOG_WARN("LR11x0 FSK setOutputPower %s%d", radioLibErr, err);
+
+    if (p.syncWordLen > 0 && p.syncWordLen <= 8) {
+        err = lora.setSyncWord(const_cast<uint8_t *>(p.syncWord), p.syncWordLen);
+        if (err != RADIOLIB_ERR_NONE)
+            LOG_WARN("LR11x0 FSK setSyncWord %s%d", radioLibErr, err);
+    }
+
+    err = lora.setWhitening((p.flags & FSK_FLAG_WHITENING) != 0);
+    if (err != RADIOLIB_ERR_NONE)
+        LOG_DEBUG("LR11x0 FSK setWhitening %s%d", radioLibErr, err);
+
+    err = lora.setCRC((p.flags & FSK_FLAG_CRC) ? 2 : 0);
+    if (err != RADIOLIB_ERR_NONE)
+        LOG_DEBUG("LR11x0 FSK setCRC %s%d", radioLibErr, err);
+
+    LOG_INFO("LR11x0 FSK begin: br=%.1fkbps dev=%.1fkHz bw=%.1fkHz pwr=%ddBm syncLen=%u", br, freqDev, rxBw, (int)p.powerDbm,
+             (unsigned)p.syncWordLen);
+    return true;
+}
+
+template <typename T> int16_t LR11x0Interface<T>::fskTransmit(const uint8_t *data, size_t len)
+{
+    const int16_t err = lora.transmit(const_cast<uint8_t *>(data), len);
+    if (err != RADIOLIB_ERR_NONE)
+        LOG_WARN("LR11x0 FSK transmit %s%d", radioLibErr, err);
+    return err;
+}
+
+template <typename T>
+int16_t LR11x0Interface<T>::fskReceive(uint8_t *buf, size_t cap, size_t *outLen, uint32_t timeoutMs, int16_t *outRssi)
+{
+    setStandby();
+
+    int16_t err = lora.startReceive();
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("LR11x0 FSK startReceive %s%d", radioLibErr, err);
+        return err;
+    }
+
+    const uint32_t deadline = millis() + timeoutMs;
+    while ((int32_t)(deadline - millis()) > 0) {
+        if (lora.getIrqStatus() & RADIOLIB_LR11X0_IRQ_RX_DONE) {
+            size_t pktLen = lora.getPacketLength();
+            if (pktLen > cap)
+                pktLen = cap;
+            err = lora.readData(buf, pktLen);
+            if (err == RADIOLIB_ERR_NONE) {
+                *outLen = pktLen;
+                if (outRssi)
+                    *outRssi = (int16_t)lround(lora.getRSSI());
+            }
+            return err;
+        }
+        delay(2);
+    }
+
+    setStandby();
+    return RADIOLIB_ERR_RX_TIMEOUT;
+}
+
+template <typename T> bool LR11x0Interface<T>::fskEnd()
+{
+    setStandby();
+
+#if ARCH_PORTDUINO
+    const float tcxoVoltage = (float)portduino_config.dio3_tcxo_voltage / 1000.0f;
+#elif !defined(LR11X0_DIO3_TCXO_VOLTAGE)
+    const float tcxoVoltage = 0;
+#else
+    const float tcxoVoltage = LR11X0_DIO3_TCXO_VOLTAGE;
+#endif
+
+    int16_t err = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_ERROR("LR11x0 return-to-LoRa %s%d", radioLibErr, err);
+        return false;
+    }
+    lora.setCRC(2);
+    lora.setRegulatorDCDC();
+    lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
+
+    startReceive();
+    return true;
+}
+
+// ---------------- Device-errors telemetry (port 363) ----------------
+//
+// RadioLib's LR11x0::getErrors / clearErrors are protected; same workaround
+// as getChipEui. Opcodes are GET_ERRORS=0x010D / CLEAR_ERRORS=0x010E. Bit
+// layout differs from SX126x (LF/HF RC and XOSC variants instead of
+// rc64k/rc13m); the host correlates with getRadioFamily() to decode.
+
+template <typename T> bool LR11x0Interface<T>::getDeviceErrors(uint16_t *out)
+{
+    if (!out)
+        return false;
+    uint8_t buf[2] = {0, 0};
+    int16_t err = module.SPIreadStream(RADIOLIB_LR11X0_CMD_GET_ERRORS, buf, sizeof(buf));
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_DEBUG("LR11x0 GET_ERRORS %s%d", radioLibErr, err);
+        return false;
+    }
+    *out = ((uint16_t)buf[0] << 8) | (uint16_t)buf[1];
+    return true;
+}
+
+template <typename T> bool LR11x0Interface<T>::clearDeviceErrors()
+{
+    int16_t err = module.SPIwriteStream(RADIOLIB_LR11X0_CMD_CLEAR_ERRORS, nullptr, 0);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_DEBUG("LR11x0 CLEAR_ERRORS %s%d", radioLibErr, err);
+        return false;
+    }
+    return true;
+}
 
 template <typename T> bool LR11x0Interface<T>::sleep()
 {

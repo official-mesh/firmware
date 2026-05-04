@@ -19,6 +19,7 @@
 
 #ifdef ARCH_ESP32
 #include "esp_task_wdt.h"
+#include <Preferences.h>
 #endif
 
 /*
@@ -425,7 +426,7 @@ void handleStatic(HTTPRequest *req, HTTPResponse *res)
 
                 LOG_WARN("File not available - %s", filenameGzip.c_str());
                 res->println("Web server is running.<br><br>The content you are looking for can't be found. Please see: <a "
-                             "href=https://meshtastic.org/docs/software/web-client/>FAQ</a>.<br><br><a "
+                             "href=https://officialmesh.org/docs/software/web-client/>FAQ</a>.<br><br><a "
                              "href=/admin>admin</a>");
 
                 return;
@@ -930,4 +931,5 @@ void handleScanNetworks(HTTPRequest *req, HTTPResponse *res)
     res->print(jsonString.c_str());
     delete value;
 }
+
 #endif

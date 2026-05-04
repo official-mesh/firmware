@@ -56,3 +56,7 @@ CMakeLists.txt
 .python3
 .claude/scheduled_tasks.lock
 userPrefs.jsonc.mcp-session-bak
+
+# Local Claude Code state and notes
+.claude/
+memory/

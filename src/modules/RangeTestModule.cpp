@@ -81,8 +81,10 @@ int32_t RangeTestModule::runOnce()
                 LOG_INFO("fixed_position()             %d", config.position.fixed_position);
 
                 // Only send packets if the channel is less than 25% utilized.
-                if (airTime->isTxAllowedChannelUtil(true)) {
+                if (!nodeDB->isPrivacyModeEnabled() && airTime->isTxAllowedChannelUtil(true)) {
                     rangeTestModuleRadio->sendPayload();
+                } else if (nodeDB->isPrivacyModeEnabled()) {
+                    LOG_DEBUG("RangeTest: send suppressed — privacy mode active");
                 }
 
                 // If we have been running for more than 8 hours, turn module back off

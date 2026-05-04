@@ -1455,18 +1455,20 @@ void UIRenderer::drawScreensaverOverlay(OLEDDisplay *display, OLEDDisplayUiState
  */
 void UIRenderer::drawIconScreen(const char *upperMsg, OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
 {
-    // draw an xbm image.
-    // Please note that everything that should be transitioned
-    // needs to be drawn relative to x and y
-
-    // draw centered icon left to right and centered above the one line of app text
+    // Everything drawn here must be relative to x and y so transitions work.
 #if defined(M5STACK_UNITC6L)
-    display->drawXbm(x + (SCREEN_WIDTH - 50) / 2, y + (SCREEN_HEIGHT - 28) / 2, icon_width, icon_height, icon_bits);
-    if (gBootSplashBoldPass) {
-        display->drawXbm(x + (SCREEN_WIDTH - 50) / 2 + 1, y + (SCREEN_HEIGHT - 28) / 2, icon_width, icon_height, icon_bits);
-    }
     display->setFont(FONT_MEDIUM);
     display->setTextAlignment(TEXT_ALIGN_LEFT);
+    {
+        const char *brand = "Official Mesh";
+        int brandW = display->getStringWidth(brand);
+        int brandX = x + (SCREEN_WIDTH - brandW) / 2;
+        int brandY = y + (SCREEN_HEIGHT - FONT_HEIGHT_MEDIUM) / 2;
+        display->drawString(brandX, brandY, brand);
+        if (gBootSplashBoldPass) {
+            display->drawString(brandX + 1, brandY, brand);
+        }
+    }
     display->setFont(FONT_SMALL);
     // Draw region in upper left
     if (upperMsg) {
@@ -1497,15 +1499,13 @@ void UIRenderer::drawIconScreen(const char *upperMsg, OLEDDisplay *display, OLED
 
     display->setTextAlignment(TEXT_ALIGN_LEFT); // Restore left align, just to be kind to any other unsuspecting code
 #else
-    display->drawXbm(x + (SCREEN_WIDTH - icon_width) / 2, y + (SCREEN_HEIGHT - FONT_HEIGHT_MEDIUM - icon_height) / 2 + 2,
-                     icon_width, icon_height, icon_bits);
-
     display->setFont(FONT_MEDIUM);
     display->setTextAlignment(TEXT_ALIGN_LEFT);
-    const char *title = "meshtastic.org";
-    display->drawString(x + getStringCenteredX(title), y + SCREEN_HEIGHT - FONT_HEIGHT_MEDIUM - 5, title);
+    const char *title = "officialmesh.org";
+    const int titleY = y + SCREEN_HEIGHT - FONT_HEIGHT_MEDIUM - 1;
+    display->drawString(x + getStringCenteredX(title), titleY, title);
     if (gBootSplashBoldPass) {
-        display->drawString(x + getStringCenteredX(title) + 1, y + SCREEN_HEIGHT - FONT_HEIGHT_MEDIUM - 5, title);
+        display->drawString(x + getStringCenteredX(title) + 1, titleY, title);
     }
     display->setFont(FONT_SMALL);
     // Draw region in upper left

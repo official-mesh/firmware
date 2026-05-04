@@ -15,15 +15,15 @@ InkHUD::LogoApplet::LogoApplet() : concurrency::OSThread("LogoApplet")
     // This behavior assists manufacturers during mass production, and should not be modified without good reason
     if (!settings->tips.safeShutdownSeen) {
         meshtastic_NodeInfoLite *ourNode = nodeDB->getMeshNode(nodeDB->getNodeNum());
-        fontTitle = fontMedium;
+        fontTitle = fontLarge;
         textLeft = xstr(APP_VERSION_SHORT);
         textRight = parseShortName(ourNode);
-        textTitle = "Meshtastic";
+        textTitle = "Official Mesh";
     } else {
-        fontTitle = fontSmall;
-        textLeft = "";
+        fontTitle = fontMedium;
+        textLeft = xstr(APP_VERSION_SHORT);
         textRight = "";
-        textTitle = xstr(APP_VERSION_SHORT);
+        textTitle = "Official Mesh";
     }
 
     bringToForeground();
@@ -85,8 +85,6 @@ void InkHUD::LogoApplet::onRender(bool full)
     }
 
 #endif
-
-    drawLogo(logoCX, logoCY, logoW, logoH, inverted ? WHITE : BLACK);
 
     if (!textLeft.empty()) {
         setFont(fontSmall);

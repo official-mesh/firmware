@@ -87,6 +87,9 @@ meshtastic_MeshPacket *MeshModule::allocErrorResponse(meshtastic_Routing_Error e
 
 void MeshModule::callModules(meshtastic_MeshPacket &mp, RxSource src)
 {
+#ifdef DEBUG_PHONE_LATENCY
+    LOG_DEBUG("[phone-lat] callModules portnum=%u t=%u", mp.decoded.portnum, (unsigned)millis());
+#endif
     // LOG_DEBUG("In call modules");
     bool moduleFound = false;
 

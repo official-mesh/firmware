@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FskParams.h"
 #include "MemoryPool.h"
 #include "MeshTypes.h"
 #include "Observer.h"
@@ -235,6 +236,140 @@ class RadioInterface
 
     /// Some boards (1st gen Pinetab Lora module) have broken IRQ wires, so we need to poll via i2c registers
     virtual bool isIRQPending() { return false; }
+
+    /**
+     * If the radio chip exposes a factory-burned 64-bit EUI (LR1110 family),
+     * write the 8 bytes into out[] and return true. SX126x and other chips
+     * with no UID register return false; out[] is left untouched.
+     *
+     * Used by the HardwareInventoryModule to surface the radio EUI as a
+     * supplementary inventory accessor on LR1110-equipped boards. The
+     * canonical inventory ID is always the MCU OTP (see PlatformUID.h);
+     * the radio EUI is auxiliary.
+     */
+    virtual bool getRadioEUI(uint8_t out[8])
+    {
+        (void)out;
+        return false;
+    }
+
+    /**
+     * Switch the radio out of LoRa and into GFSK mode with the given
+     * config. Returns true on success, false if the radio doesn't
+     * support runtime FSK switching (the default base implementation).
+     *
+     * After fskBegin succeeds, the chip is in FSK mode. The caller is
+     * responsible for calling fskEnd() to return to LoRa before any
+     * normal mesh traffic resumes; until then no LoRa packets will be
+     * sent or received. Used by FskSideChannelModule (port 362).
+     */
+    virtual bool fskBegin(const FskParams &p)
+    {
+        (void)p;
+        return false;
+    }
+
+    /**
+     * Transmit a raw FSK frame. Blocks until sent or error. The radio
+     * must already be in FSK mode (fskBegin previously succeeded).
+     * Returns the underlying RadioLib error code; 0 on success.
+     */
+    virtual int16_t fskTransmit(const uint8_t *data, size_t len)
+    {
+        (void)data;
+        (void)len;
+        return -1;
+    }
+
+    /**
+     * Receive a single FSK frame, blocking up to timeoutMs. The radio
+     * must already be in FSK mode.
+     *
+     * On success returns the RadioLib error code 0 and writes the frame
+     * length to *outLen, RSSI to *outRssi (if non-null). On timeout
+     * returns the RadioLib timeout error.
+     */
+    virtual int16_t fskReceive(uint8_t *buf, size_t cap, size_t *outLen, uint32_t timeoutMs, int16_t *outRssi)
+    {
+        (void)buf;
+        (void)cap;
+        (void)outLen;
+        (void)timeoutMs;
+        (void)outRssi;
+        return -1;
+    }
+
+    /**
+     * Restore LoRa mode and resume normal mesh receive. Must be called
+     * to undo a successful fskBegin. After this returns true, normal
+     * mesh traffic flows again.
+     */
+    virtual bool fskEnd() { return false; }
+
+    /**
+     * Multi-SF / multi-channel passive scan support (port 358 RAW_RECV
+     * cap-hi bit 2, B1).  Switch the LoRa radio onto a transient
+     * (cf_hz, sf, bw_khz) slot for the caller to dwell on.
+     *
+     *  - cf_hz   : carrier frequency in hertz (e.g. 903_000_000).
+     *  - sf      : LoRa spreading factor (7..12).
+     *  - bw_khz  : bandwidth in kHz (typically 125 / 250 / 500).
+     *
+     * Returns true on success, false if the radio family cannot
+     * runtime-retune.  Default base implementation returns false.
+     * Caller must invoke ``scanEnd()`` to restore the operator's
+     * configured LoRa channel before normal mesh traffic resumes.
+     *
+     * Concurrency: must be called with the TX path muted
+     * (BlackoutModule sticky mute is the recommended cooperator), and
+     * never re-entrantly while a scan is in progress.  RawRecvModule
+     * (port 358) drives this from its OSThread runOnce(), so the
+     * mesh-stack TX gate sees a quiescent radio for the dwell window.
+     */
+    virtual bool scanBegin(uint32_t cf_hz, uint8_t sf, uint16_t bw_khz)
+    {
+        (void)cf_hz;
+        (void)sf;
+        (void)bw_khz;
+        return false;
+    }
+
+    /**
+     * Restore the operator's configured LoRa channel after a successful
+     * ``scanBegin()`` chain.  After this returns true, normal mesh
+     * traffic flows again.  Returns false on radios that don't support
+     * scan retuning, or on a low-level RadioLib error.
+     */
+    virtual bool scanEnd() { return false; }
+
+    /**
+     * Identifies the radio family so a host querying device-errors
+     * (RadioDiagnosticsModule, port 363) knows how to decode the
+     * 16-bit chip-specific error bitmap.
+     *
+     * 0 = unknown / unsupported
+     * 1 = SX126x family (SX1261 / SX1262 / SX1268)
+     * 2 = LR11x0 family (LR1110 / LR1120 / LR1121)
+     */
+    virtual uint8_t getRadioFamily() const { return 0; }
+
+    /**
+     * Read the chip's latched device-error bitmap. The bit layout is
+     * chip-specific — the host correlates with `getRadioFamily()` to
+     * decode. Returns true if the read succeeded and *out is valid;
+     * false if the radio doesn't support this query.
+     */
+    virtual bool getDeviceErrors(uint16_t *out)
+    {
+        (void)out;
+        return false;
+    }
+
+    /**
+     * Clear the chip's latched device-error bitmap. Returns true on
+     * success.
+     */
+    virtual bool clearDeviceErrors() { return false; }
 
     // Whether we use the default frequency slot given our LoRa config (region and modem preset)
     static bool uses_default_frequency_slot;

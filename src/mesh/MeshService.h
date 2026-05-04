@@ -175,6 +175,11 @@ class MeshService
     /// Send a packet to the phone
     void sendToPhone(meshtastic_MeshPacket *p);
 
+    /// Bump fromNum and notify observers immediately. Replaces direct fromNum++
+    /// so phone-API replies don't have to wait for the next MeshService::loop()
+    /// tick to fire fromNumChanged.
+    void notifyFromNumChanged();
+
     /// Send an MQTT message to the phone for client proxying
     virtual void sendMqttMessageToClientProxy(meshtastic_MqttClientProxyMessage *m);
 

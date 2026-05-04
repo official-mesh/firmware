@@ -8,8 +8,18 @@
 #include "modules/TrafficManagementModule.h"
 #endif
 #include "NodeDB.h"
+#include "modules/HopObfuscationModule.h"
+#include "modules/RebroadcastJitterModule.h"
 
 NextHopRouter::NextHopRouter() {}
+
+NextHopRouter::~NextHopRouter()
+{
+    for (auto &entry : _jitterQueue) {
+        packetPool.release(entry.packet);
+    }
+    _jitterQueue.clear();
+}
 
 PendingPacket::PendingPacket(meshtastic_MeshPacket *p, uint8_t numRetransmissions)
 {
@@ -28,6 +38,14 @@ ErrorCode NextHopRouter::send(meshtastic_MeshPacket *p)
 
     p->next_hop = getNextHop(p->to, p->relay_node).value_or(NO_NEXT_HOP_PREFERENCE); // set the next hop
     LOG_DEBUG("Setting next hop for packet with dest %x to %x", p->to, p->next_hop);
+
+    // When hop obfuscation is active, replace our real last-byte ID with a random value
+    // before transmission. Internal routing decisions above use the real value; only the
+    // over-the-air relay_node is randomized. Side effect: other nodes cannot learn a next-hop
+    // route through us, so DMs routed via us fall back to flooding — intentional privacy trade-off.
+    if (!isFromUs(p) && hopObfuscationModule && hopObfuscationModule->isEnabled()) {
+        p->relay_node = (uint8_t)random(1, 256); // 1-255, avoiding NO_RELAY_NODE=0
+    }
 
     // If it's from us, ReliableRouter already handles retransmissions if want_ack is set. If a next hop is set and hop limit is
     // not 0 or want_ack is set, start retransmissions
@@ -120,6 +138,8 @@ void NextHopRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtast
             Router::cancelSending(p->to, p->decoded.request_id); // cancel rebroadcast for this DM
             // stop retransmission for the original packet
             stopRetransmission(p->to, p->decoded.request_id); // for original packet, from = to and id = request_id
+            // cancel any jitter-queued rebroadcast so ACKed packets aren't spuriously re-sent
+            cancelJittered(p->to, p->decoded.request_id);
         }
     }
 
@@ -153,8 +173,30 @@ bool NextHopRouter::perhapsRebroadcast(const meshtastic_MeshPacket *p)
                         tosend->hop_limit = 0;
                         LOG_INFO("Traffic management: exhausting hops for 0x%08x, setting hop_limit=0", getFrom(p));
                     } else if (shouldDecrementHopLimit(p)) {
-                        // Use shared logic to determine if hop_limit should be decremented
-                        tosend->hop_limit--; // bump down the hop count
+                        // Use shared logic to determine if hop_limit should be decremented.
+                        // When hop obfuscation is active, replace the deterministic decrement with a
+                        // single probabilistic draw that partitions into three outcomes:
+                        //   [0, free_hop)              → free hop   (no decrement)
+                        //   [free_hop, free+double)     → double hop (two decrements, i.e. extra −1)
+                        //   [free_hop+double_hop, 100)  → normal     (one decrement)
+                        if (hopObfuscationModule && hopObfuscationModule->isEnabled()) {
+                            uint8_t r = (uint8_t)random(0, 100);
+                            uint8_t freeThresh = hopObfuscationModule->getFreeHopChance();
+                            uint8_t dblThresh = freeThresh + hopObfuscationModule->getDoubleHopChance();
+                            if (r < freeThresh) {
+                                LOG_DEBUG("HopObfuscation: free hop (r=%d), hop_limit preserved at %d", r, tosend->hop_limit);
+                                // no decrement
+                            } else if (r < dblThresh) {
+                                // double hop — clamp to zero
+                                tosend->hop_limit = (tosend->hop_limit >= 2) ? tosend->hop_limit - 2 : 0;
+                                LOG_DEBUG("HopObfuscation: double hop (r=%d), hop_limit=%d", r, tosend->hop_limit);
+                            } else {
+                                tosend->hop_limit--;
+                                LOG_DEBUG("HopObfuscation: normal hop (r=%d), hop_limit=%d", r, tosend->hop_limit);
+                            }
+                        } else {
+                            tosend->hop_limit--; // bump down the hop count
+                        }
                     } else {
                         LOG_INFO("favorite-ROUTER/CLIENT_BASE-to-ROUTER/CLIENT_BASE rebroadcast: preserving hop_limit");
                     }
@@ -166,7 +208,25 @@ bool NextHopRouter::perhapsRebroadcast(const meshtastic_MeshPacket *p)
                     }
 #endif
 
-                    if (p->next_hop == NO_NEXT_HOP_PREFERENCE) {
+                    // When privacy mode is active, suppress terminal relay transmissions (hop_limit=0).
+                    // A hop_limit=0 relay identifies our device as the last hop before the destination —
+                    // the recipient knows our device is their direct RF neighbor, which reveals our
+                    // location even when relay_node is randomized by hop obfuscation.
+                    if (tosend->hop_limit == 0 && nodeDB->isPrivacyModeEnabled()) {
+                        LOG_DEBUG("Privacy: suppressing terminal relay (hop_limit=0 exposes proximity)");
+                        packetPool.release(tosend);
+                        return false;
+                    }
+
+                    if (rebroadcastJitterModule && rebroadcastJitterModule->isEnabled()) {
+                        uint8_t halfWindow = rebroadcastJitterModule->getJitterMs();
+                        int32_t offset = (int32_t)random(0, (long)halfWindow * 2 + 1) - (int32_t)halfWindow;
+                        // Floor at 5ms so we never transmit before the CW backoff window starts
+                        uint32_t sendAfter = millis() + (uint32_t)max(5, offset);
+                        _jitterQueue.push_back({tosend, sendAfter});
+                        LOG_DEBUG("RebroadcastJitter: queued packet 0x%08x, send in %dms (offset %dms)",
+                                  tosend->id, (int)(sendAfter - millis()), offset);
+                    } else if (p->next_hop == NO_NEXT_HOP_PREFERENCE) {
                         FloodingRouter::send(tosend);
                     } else {
                         NextHopRouter::send(tosend);
@@ -354,4 +414,46 @@ void NextHopRouter::setNextTx(PendingPacket *pending)
     LOG_DEBUG("Setting next retransmission in %u msecs: ", d);
     printPacket("", pending->packet);
     setReceivedMessage(); // Run ASAP, so we can figure out our correct sleep time
+}
+
+void NextHopRouter::cancelJittered(NodeNum from, PacketId id)
+{
+    for (auto it = _jitterQueue.begin(); it != _jitterQueue.end(); ) {
+        if (getFrom(it->packet) == from && it->packet->id == id) {
+            LOG_DEBUG("RebroadcastJitter: cancelling queued packet 0x%08x (ACK received)", id);
+            packetPool.release(it->packet);
+            it = _jitterQueue.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+int32_t NextHopRouter::processJitterQueue()
+{
+    if (_jitterQueue.empty())
+        return INT32_MAX;
+
+    uint32_t now = millis();
+    int32_t nextDue = INT32_MAX;
+
+    for (auto it = _jitterQueue.begin(); it != _jitterQueue.end(); ) {
+        if ((int32_t)(it->sendAfterMsec - now) <= 0) {
+            meshtastic_MeshPacket *p = it->packet;
+            LOG_DEBUG("RebroadcastJitter: sending queued packet 0x%08x", p->id);
+            if (p->next_hop == NO_NEXT_HOP_PREFERENCE) {
+                FloodingRouter::send(p);
+            } else {
+                NextHopRouter::send(p);
+            }
+            it = _jitterQueue.erase(it);
+        } else {
+            int32_t remaining = (int32_t)(it->sendAfterMsec - now);
+            if (remaining < nextDue)
+                nextDue = remaining;
+            ++it;
+        }
+    }
+
+    return nextDue;
 }

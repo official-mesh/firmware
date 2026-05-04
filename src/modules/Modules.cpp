@@ -3,6 +3,29 @@
 #include "buzz/BuzzerFeedbackThread.h"
 #include "modules/SystemCommandsModule.h"
 #endif
+#include "modules/BlackoutModule.h"
+#include "modules/CapabilitiesModule.h"
+#include "modules/CoverTrafficModule.h"
+#include "modules/FskSideChannelModule.h"
+#include "modules/HardwareInventoryModule.h"
+#include "modules/HopObfuscationModule.h"
+#include "modules/PriorityTxModule.h"
+#include "modules/RadioDiagnosticsModule.h"
+#ifdef ARCH_ESP32
+#include "modules/MultiWifiModule.h"
+#endif
+#include "modules/PrivacyModeModule.h"
+#include "modules/OriginatorTxJitterModule.h"
+#include "modules/PanicButtonModule.h"
+#include "modules/RebroadcastJitterModule.h"
+#include "modules/RawRecvModule.h"
+#include "modules/RawSendModule.h"
+#if HAS_RFFI_COUNTERMEASURES
+#include "modules/RfFingerprintCountermeasuresModule.h"
+#endif
+#if HAS_WIREGUARD
+#include "modules/WireGuardControlModule.h"
+#endif
 #include "modules/StatusLEDModule.h"
 #if !MESHTASTIC_EXCLUDE_REPLYBOT
 #include "ReplyBotModule.h"
@@ -120,6 +143,30 @@ void setupModules()
     }
 #endif
     statusLEDModule = new StatusLEDModule();
+    capabilitiesModule = new CapabilitiesModule();
+    privacyModeModule = new PrivacyModeModule();
+#ifdef ARCH_ESP32
+    multiWifiModule = new MultiWifiModule();
+#endif
+    hopObfuscationModule = new HopObfuscationModule();
+    rebroadcastJitterModule = new RebroadcastJitterModule();
+    originatorTxJitterModule = new OriginatorTxJitterModule();
+    coverTrafficModule = new CoverTrafficModule();
+    blackoutModule = new BlackoutModule();
+    panicButtonModule = new PanicButtonModule();
+    hardwareInventoryModule = new HardwareInventoryModule();
+    fskSideChannelModule = new FskSideChannelModule();
+    radioDiagnosticsModule = new RadioDiagnosticsModule();
+    priorityTxModule = new PriorityTxModule();
+    rawSendModule = new RawSendModule();
+    rawRecvModule = new RawRecvModule();
+    rawRecvControlModule = new RawRecvControlModule();
+#if HAS_RFFI_COUNTERMEASURES
+    rfFingerprintCountermeasuresModule = new RfFingerprintCountermeasuresModule();
+#endif
+#if HAS_WIREGUARD
+    wireGuardControlModule = new WireGuardControlModule();
+#endif
 #if !MESHTASTIC_EXCLUDE_REPLYBOT
     new ReplyBotModule();
 #endif

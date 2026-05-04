@@ -113,6 +113,7 @@ enum MenuAction {
     TOGGLE_DISPLAY_UNITS,
     // Network
     TOGGLE_WIFI,
+    TOGGLE_WIFI_OPEN_FALLBACK,
     // Administration
     RESET_NODEDB_ALL,
     RESET_NODEDB_KEEP_FAVORITES,

@@ -1,6 +1,7 @@
 #include "RadioLibInterface.h"
 #include "MeshTypes.h"
 #include "NodeDB.h"
+#include "modules/BlackoutModule.h"
 #include "PowerMon.h"
 #include "SPILock.h"
 #include "Throttle.h"
@@ -176,6 +177,15 @@ ErrorCode RadioLibInterface::send(meshtastic_MeshPacket *p)
     }
 
 #endif
+
+    // Blackout gate: radio-silent mode suppresses every outbound LoRa packet,
+    // both own-traffic (NodeInfo, position, telemetry, user text) and routed
+    // rebroadcasts.  RX is untouched.  See src/modules/BlackoutModule.cpp.
+    if (blackoutModule && blackoutModule->isActive()) {
+        LOG_DEBUG("Blackout active — dropping TX for packet id=0x%08x", p->id);
+        packetPool.release(p);
+        return ERRNO_DISABLED;
+    }
 
     if (p->to == NODENUM_BROADCAST_NO_LORA) {
         LOG_DEBUG("Drop no-LoRa pkt");
@@ -580,6 +590,149 @@ void RadioLibInterface::setStandby()
     // neither sending nor receiving
     powerMon->clearState(meshtastic_PowerMon_State_Lora_RXOn);
     powerMon->clearState(meshtastic_PowerMon_State_Lora_TXOn);
+}
+
+bool RadioLibInterface::priorityTransmit(meshtastic_MeshPacket *p, uint8_t repeats, uint16_t repeatJitterMs,
+                                          uint16_t preambleSymbols, int8_t powerDbm, uint8_t flags,
+                                          uint8_t *outFramesSent, uint32_t *outAirtimeMs)
+{
+    if (outFramesSent)
+        *outFramesSent = 0;
+    if (outAirtimeMs)
+        *outAirtimeMs = 0;
+
+    // Respect explicit user-side TX-mute. PriorityTx must not punch through Blackout.
+    if (blackoutModule && blackoutModule->isActive()) {
+        LOG_WARN("PriorityTx: refusing — blackout active");
+        return false;
+    }
+    if (disabled || !config.lora.tx_enabled) {
+        LOG_WARN("PriorityTx: refusing — LoRa TX disabled");
+        return false;
+    }
+    if (sendingPacket != NULL) {
+        LOG_WARN("PriorityTx: refusing — TX already in flight");
+        return false;
+    }
+    if (p == nullptr || p->which_payload_variant != meshtastic_MeshPacket_encrypted_tag) {
+        LOG_WARN("PriorityTx: refusing — packet not pre-encrypted");
+        return false;
+    }
+    if (repeats == 0)
+        repeats = 1;
+
+    // Optional pre-flight CAD probe — courtesy check before clobbering the
+    // channel.  isChannelActive() handles its own standby/scan/restore.
+    if (flags & PRIORITY_TX_FLAG_RESPECT_CAD) {
+        if (isChannelActive()) {
+            LOG_INFO("PriorityTx: CAD reports channel busy, refusing burst");
+            return false;
+        }
+    }
+
+    // Optional auto-preamble: size the preamble to cover the airtime of a
+    // max-length LoRa packet at the current modem preset, so any in-flight
+    // packet on the channel completes before our payload begins.  This
+    // overrides any explicit `preambleSymbols` value.
+    if ((flags & PRIORITY_TX_FLAG_AUTO_PREAMBLE_MAX) && bw > 0.0f) {
+        const uint32_t maxPacketMs = getPacketTime((uint32_t)MAX_LORA_PAYLOAD_LEN, false);
+        const uint32_t symbolTimeUs = (uint32_t)((float)(1u << sf) * 1000.0f / bw);
+        if (symbolTimeUs > 0) {
+            uint32_t needed = (maxPacketMs * 1000u + symbolTimeUs - 1) / symbolTimeUs;
+            if (needed < 16)
+                needed = 16; // never shorter than the standard default
+            if (needed > 65535)
+                needed = 65535;
+            preambleSymbols = (uint16_t)needed;
+            LOG_INFO("PriorityTx: auto-preamble = %u symbols (~%u ms covers max packet)", (unsigned)needed,
+                     (unsigned)maxPacketMs);
+        }
+    }
+
+    setStandby();
+
+    // Override preamble for the burst, if requested.
+    const uint16_t savedPreamble = preambleLength;
+    bool preambleChanged = false;
+    if (preambleSymbols != 0 && preambleSymbols != savedPreamble) {
+        int16_t err = iface->setPreambleLength(preambleSymbols);
+        if (err == RADIOLIB_ERR_NONE)
+            preambleChanged = true;
+        else
+            LOG_WARN("PriorityTx: setPreambleLength %s%d", radioLibErr, err);
+    }
+
+    // Override TX power for the burst, if requested. The chip clamps
+    // to its physical limits and may reject out-of-range values; in
+    // that case we proceed at the existing power.
+    const int8_t savedPower = power;
+    bool powerChanged = false;
+    if (powerDbm != PRIORITY_TX_POWER_USE_CONFIGURED && powerDbm != savedPower) {
+        int16_t err = iface->setOutputPower(powerDbm);
+        if (err == RADIOLIB_ERR_NONE)
+            powerChanged = true;
+        else
+            LOG_WARN("PriorityTx: setOutputPower %s%d (requested=%d)", radioLibErr, err, (int)powerDbm);
+    }
+
+    // The burst owns preamble/power/CF for its duration — block the per-packet
+    // RFFI dither in configHardwareForSend() from re-randomising on top of our
+    // explicit overrides.  Cleared below before startReceive() so the RX
+    // restore path runs against the operator's configured values.
+    priorityTxOverridesActive = true;
+
+    configHardwareForSend(); // chip-specific PA / TXEN setup
+
+    // Pack the on-air buffer once, then blast it `repeats` times. beginSending
+    // sets sendingPacket = p; clear it immediately so we leave the queue state
+    // sane for whoever runs next.
+    size_t numbytes = beginSending(p);
+    sendingPacket = NULL;
+
+    const uint32_t t0 = millis();
+    uint8_t framesSent = 0;
+    bool ok = true;
+
+    for (uint8_t i = 0; i < repeats; i++) {
+        int16_t err = iface->transmit((uint8_t *)&radioBuffer, numbytes);
+        if (err != RADIOLIB_ERR_NONE) {
+            LOG_WARN("PriorityTx: transmit %s%d (frame %u/%u)", radioLibErr, err, (unsigned)(i + 1), (unsigned)repeats);
+            ok = false;
+            break;
+        }
+        framesSent++;
+        txGood++;
+
+        if (i + 1 < repeats && repeatJitterMs > 0) {
+            const uint32_t pause = (uint32_t)random(0, (long)repeatJitterMs + 1);
+            delay(pause);
+        }
+    }
+
+    // Restore preamble + power before returning to LoRa RX.
+    if (preambleChanged) {
+        int16_t err = iface->setPreambleLength(savedPreamble);
+        if (err != RADIOLIB_ERR_NONE)
+            LOG_WARN("PriorityTx: restore setPreambleLength %s%d", radioLibErr, err);
+    }
+    if (powerChanged) {
+        int16_t err = iface->setOutputPower(savedPower);
+        if (err != RADIOLIB_ERR_NONE)
+            LOG_WARN("PriorityTx: restore setOutputPower %s%d", radioLibErr, err);
+    }
+
+    priorityTxOverridesActive = false;
+
+    startReceive();
+
+    if (outFramesSent)
+        *outFramesSent = framesSent;
+    if (outAirtimeMs)
+        *outAirtimeMs = millis() - t0;
+
+    LOG_INFO("PriorityTx: blast complete (%u/%u frames, %u ms)", (unsigned)framesSent, (unsigned)repeats,
+             (unsigned)(millis() - t0));
+    return ok;
 }
 
 /** start an immediate transmit */

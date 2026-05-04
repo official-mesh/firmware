@@ -59,7 +59,7 @@ class Channels
     /** The index of the primary channel */
     ChannelIndex getPrimaryIndex() const { return primaryIndex; }
 
-    ChannelIndex getNumChannels() { return channelFile.channels_count; }
+    ChannelIndex getNumChannels() const { return channelFile.channels_count; }
 
     /// Called by NodeDB on initial boot when the radio config settings are unset.  Set a default single channel config.
     void initDefaults();
@@ -93,8 +93,6 @@ class Channels
     bool anyMqttEnabled();
 
     bool ensureLicensedOperation();
-
-    bool setDefaultPresetCryptoForHash(ChannelHash channelHash);
 
     int16_t getHash(ChannelIndex i) { return hashes[i]; }
 

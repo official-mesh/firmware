@@ -103,12 +103,24 @@ meshtastic_Telemetry DeviceTelemetryModule::getDeviceTelemetry()
     t.variant.device_metrics.has_uptime_seconds = true;
 
     t.variant.device_metrics.air_util_tx = airTime->utilizationTXPercent();
-    t.variant.device_metrics.battery_level = (!powerStatus->getHasBattery() || powerStatus->getIsCharging())
-                                                 ? MAGIC_USB_BATTERY_LEVEL
-                                                 : powerStatus->getBatteryChargePercent();
     t.variant.device_metrics.channel_utilization = airTime->channelUtilizationPercent();
-    t.variant.device_metrics.voltage = powerStatus->getBatteryVoltageMv() / 1000.0;
-    t.variant.device_metrics.uptime_seconds = getUptimeSeconds();
+    t.variant.device_metrics.uptime_seconds = getUptimeSeconds() + nodeDB->getPrivacyUptimeOffsetSecs();
+
+    if (nodeDB->isPrivacyModeEnabled()) {
+        // Derive plausible but uncorrelated battery readings from the (rotation-randomized) node number.
+        // This produces stable values within a single identity period (same node num = same fake values)
+        // but changes on every rotation, breaking cross-rotation battery trajectory correlation.
+        uint32_t n = nodeDB->getNodeNum();
+        uint8_t fakePct = 20 + (uint8_t)((n & 0xFF) % 65);          // 20..84 %
+        float fakeVoltage = 3.45f + ((float)((n >> 8) & 0xFF) / 255.0f) * 0.70f; // 3.45..4.15 V
+        t.variant.device_metrics.battery_level = fakePct;
+        t.variant.device_metrics.voltage = fakeVoltage;
+    } else {
+        t.variant.device_metrics.battery_level = (!powerStatus->getHasBattery() || powerStatus->getIsCharging())
+                                                     ? MAGIC_USB_BATTERY_LEVEL
+                                                     : powerStatus->getBatteryChargePercent();
+        t.variant.device_metrics.voltage = powerStatus->getBatteryVoltageMv() / 1000.0;
+    }
 
     return t;
 }
@@ -119,7 +131,7 @@ meshtastic_Telemetry DeviceTelemetryModule::getLocalStatsTelemetry()
     telemetry.which_variant = meshtastic_Telemetry_local_stats_tag;
     telemetry.variant.local_stats = meshtastic_LocalStats_init_zero;
     telemetry.time = getTime();
-    telemetry.variant.local_stats.uptime_seconds = getUptimeSeconds();
+    telemetry.variant.local_stats.uptime_seconds = getUptimeSeconds() + nodeDB->getPrivacyUptimeOffsetSecs();
     telemetry.variant.local_stats.channel_utilization = airTime->channelUtilizationPercent();
     telemetry.variant.local_stats.air_util_tx = airTime->utilizationTXPercent();
     telemetry.variant.local_stats.num_online_nodes = numOnlineNodes;

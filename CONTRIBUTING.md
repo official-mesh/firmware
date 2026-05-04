@@ -1,47 +1,119 @@
-# Contributing to Meshtastic Firmware
+# Contributing to the Official Mesh Firmware
 
-We're excited that you're interested in contributing to the Meshtastic firmware! This document provides a high-level overview of how you can get involved.
+The Firmware is a small project run by one author working under a
+pseudonym. The contribution model below reflects that, not corporate-FOSS
+conventions.
 
-## Important First Steps
+## Filing issues
 
-Before you begin, please:
+Bug reports, feature requests, and threat-model challenges are welcome via
+GitHub Issues. Useful reports include:
 
-1. **Read our documentation**: Our [official documentation](https://meshtastic.org/docs/) is a crucial resource. It contains essential information about the project.
+- The Firmware version (commit hash) you're running.
+- Hardware (board variant, radio chip — `SX1262` or `LR1110`).
+- A specific reproduction, with logs if possible.
 
-2. **Check out the firmware build guide**: For specific instructions on setting up your development environment and building the firmware, refer to our [Firmware Build Guide](https://meshtastic.org/docs/development/firmware/build/).
+For privacy-relevant findings — i.e., something the Firmware is supposed to defend
+against but doesn't — see [`SECURITY.md`](SECURITY.md) instead.
 
-3. Read our [Code of Conduct](https://meshtastic.org/docs/legal/conduct/)
+## Submitting changes
 
-4. Join our [Discord community](https://discord.com/invite/ktMAKGBnBs) to connect with developers and other contributors to get help.
+1. Fork the repository.
+2. Make your changes on a feature branch.
+3. Open a pull request with a description of *what* and *why*.
 
-## Getting Help and Discussing Ideas
+By submitting a PR you're agreeing that your contribution is licensed
+under the **existing license of each file you touch** — AGPL-3.0-only for
+new files, GPL-3.0 for modifications to upstream-derived files. The full
+list of AGPL-licensed novel files lives in
+[`LICENSES/AGPL_FILES.txt`](LICENSES/AGPL_FILES.txt); everything else is
+upstream-derived GPL-3.0.
 
-We encourage open communication and discussion before diving into code changes:
+For changes that touch any file listed in `LICENSES/AGPL_FILES.txt`, you
+must additionally sign the suite's
+[Contributor License Agreement](https://github.com/official-mesh/meshbot/blob/main/CLA.md),
+hosted in the [`official-mesh/meshbot`](https://github.com/official-mesh/meshbot)
+repo. Sign it the same way as for meshbot — by adding the agreement
+statement as a comment on your first PR (see the **How to sign** section in
+`CLA.md`). The CLA exists so that the Maintainer can offer the AGPL code
+under alternative commercial terms; contributors retain copyright in their
+contributions.
 
-1. **Use GitHub Discussions**: For new ideas, questions, or to discuss potential changes, start a conversation in our [GitHub Discussions](https://github.com/meshtastic/firmware/discussions) first. This helps us collaborate and avoid duplicate work.
+Modifications to upstream-derived GPL-3.0 files do **not** require the CLA.
 
-2. **Join our Discord**: For real-time chat and quick questions, join our [Discord server](https://discord.com/invite/ktMAKGBnBs). It's a great place to get help and connect with other developers and the community.
+## Scope and what gets merged
 
-3. **Reporting Issues**: If you've identified a bug, please use our bug report template when creating a new issue in the [issue tracker](https://github.com/meshtastic/firmware/issues). Ensure you've searched existing issues to avoid duplicates.
+The Firmware is opinionated about what belongs in its privacy-module surface.
+Things that are likely to land:
 
-## Making Contributions
+- New countermeasures against documented attacks on LoRa mesh privacy.
+- Bug fixes, hardware support, build-system improvements.
+- Better documentation and threat-model notes.
+- Symmetric radio features (work on both SX1262 and LR1110).
 
-> [!IMPORTANT]
-> Before making any contributions, you must sign our Contributor License Agreement (CLA). You can do this by visiting https://cla-assistant.io/meshtastic/firmware. Be sure to use the GitHub account you will use to submit your contributions when signing.
+Things that probably won't land:
 
-1. Fork the repository
-2. Create a new branch for your feature or bug fix
-3. Make your changes
-4. Test your changes thoroughly
-5. Create a pull request with a clear description, using the provided template, of your changes. Be sure to enable "Allow edits from maintainers".
+- Convenience or user-experience features that don't relate to privacy.
+- Asymmetric radio capabilities (GNSS, WiFi-on-radio, chip-specific
+  features). See [`ABOUT.md`](ABOUT.md) for the rationale.
+- Anything that introduces a "verified author" or attestation mechanism for
+  Firmware devices themselves. (The Firmware is explicitly anti-attestation
+  for device identity; shared secrets for non-identity purposes are fine.)
 
-## Coding Standards
+If you're unsure whether a change is in scope, file an issue first to
+discuss.
 
-To ensure consistent code formatting across the project:
+## Code style
 
-1. Install the [Trunk](https://marketplace.visualstudio.com/items?itemName=Trunk.io) extension for Visual Studio Code.
-2. Before submitting your changes, run `trunk fmt` to automatically format your code according to our standards.
+Run `trunk fmt` before submitting. The CI gate rejects unformatted code.
 
-Adhering to these formatting guidelines helps maintain code consistency and makes the review process smoother.
+Coding conventions follow the upstream Meshtastic firmware's conventions
+where possible — naming patterns, module framework, threading model — so
+that diffs against upstream remain legible. New Firmware modules use the
+`SinglePortModule` template pattern; see existing modules in `src/modules/`
+for examples.
 
-Thank you for contributing to Meshtastic!
+## License headers on new files
+
+New files must carry SPDX headers. For C++ source/header files:
+
+```
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: <year> <your name or pseudonym>
+```
+
+For markdown documentation:
+
+```
+<!--
+SPDX-License-Identifier: CC-BY-SA-4.0
+SPDX-FileCopyrightText: <year> <your name or pseudonym>
+-->
+```
+
+If your contribution modifies an existing upstream-derived file, do **not**
+change its license header. Modifications to GPL-3.0 files inherit the
+GPL-3.0 license; this is consistent with the dual-licensing arrangement
+described in [`NOTICE.md`](NOTICE.md).
+
+## Response time and project pace
+
+The Firmware is maintained by one person. Responses to issues and PRs may take
+days or weeks. The project does not have a release schedule; releases
+happen in bulk, on the maintainer's timeline.
+
+If your change is time-sensitive, fork — that's the whole point of an
+open-source license.
+
+## Code of conduct
+
+See [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md). It's brief.
+
+## Not a community-managed project
+
+The Firmware is intentionally not modeled on a community-managed FOSS project.
+There is no Discord, no governance committee, no roadmap voting, no
+working groups, no quarterly contributor sync. Communication happens on
+GitHub. If a feature you want isn't being addressed and you're frustrated,
+the AGPL gives you the right to fork and the freedom to do it. That right
+is the point.

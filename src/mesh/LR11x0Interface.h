@@ -31,11 +31,37 @@ template <class T> class LR11x0Interface : public RadioLibInterface
     void resetAGC() override;
 #endif
 
+    /**
+     * Factory-burned 64-bit chipEUI from OTP. Cached at init; immutable.
+     * Used by HardwareInventoryModule (port 361) as a supplementary
+     * inventory accessor on LR1110-equipped boards.
+     */
+    bool getRadioEUI(uint8_t out[8]) override
+    {
+        if (!chipEuiValid)
+            return false;
+        memcpy(out, cachedChipEui, 8);
+        return true;
+    }
+
+    bool fskBegin(const FskParams &p) override;
+    int16_t fskTransmit(const uint8_t *data, size_t len) override;
+    int16_t fskReceive(uint8_t *buf, size_t cap, size_t *outLen, uint32_t timeoutMs, int16_t *outRssi) override;
+    bool fskEnd() override;
+
+    uint8_t getRadioFamily() const override { return 2; /* LR11x0 */ }
+    bool getDeviceErrors(uint16_t *out) override;
+    bool clearDeviceErrors() override;
+
   protected:
     /**
      * Specific module instance
      */
     T lora;
+
+    /// Factory-burned chipEUI cached from OTP at init() time.
+    uint8_t cachedChipEui[8] = {0};
+    bool chipEuiValid = false;
 
     /**
      * Glue functions called from ISR land

@@ -12,8 +12,13 @@
 #include "main.h"
 #include "modules/CannedMessageModule.h"
 #include "modules/ExternalNotificationModule.h"
+#include "modules/PanicButtonModule.h"
 #include "power.h"
 #include "sleep.h"
+#include "FSCommon.h"
+#ifdef ARCH_ESP32
+#include <Preferences.h>
+#endif
 #ifdef ARCH_PORTDUINO
 #include "platform/portduino/PortduinoGlue.h"
 #endif
@@ -252,6 +257,57 @@ int32_t ButtonThread::runOnce()
                 this->notifyObservers(&evt);
                 playComboTune();
                 break;
+#ifdef ARCH_ESP32
+            case 5: {
+                // Toggle privacy mode flag and reboot (ESP32 only)
+                LOG_INFO("5x press detected - toggling privacy mode and rebooting");
+                Preferences prefs;
+                prefs.begin("meshtastic", false);
+                bool currentMode = prefs.getBool("privacyMode", false);
+                prefs.putBool("privacyMode", !currentMode);
+                if (!currentMode) {
+                    // Turning ON - back up original keypair
+                    prefs.putBytes("origPubKey", config.security.public_key.bytes, config.security.public_key.size);
+                    prefs.putBytes("origPrivKey", config.security.private_key.bytes, config.security.private_key.size);
+                } else {
+                    // Turning OFF - restore original keypair
+                    uint8_t buf[32];
+                    if (prefs.getBytes("origPrivKey", buf, 32) == 32) {
+                        memcpy(config.security.private_key.bytes, buf, 32);
+                        config.security.private_key.size = 32;
+                    }
+                    if (prefs.getBytes("origPubKey", buf, 32) == 32) {
+                        memcpy(config.security.public_key.bytes, buf, 32);
+                        config.security.public_key.size = 32;
+                    }
+                    prefs.remove("origPubKey");
+                    prefs.remove("origPrivKey");
+                    nodeDB->saveToDisk(SEGMENT_CONFIG);
+                }
+                prefs.remove("privacyNodeNum");
+                prefs.remove("privacyNamesGen");
+                prefs.remove("privacyHwModel");
+                prefs.end();
+                playComboTune();
+                // Reboot to apply
+                rebootAtMsec = millis() + 2000;
+                break;
+            }
+#endif
+#if defined(ARCH_ESP32) && HAS_SCREEN
+            case 7:
+                // PanicButtonModule (port 367): "burn current identity, cease
+                // all transmissions" — operator-deliberate gesture on a
+                // screen-and-button device.  7-click is hard to hit by
+                // accident yet doable under stress; the module then opens a
+                // 3-second abort window with a screen banner before
+                // committing (rotates privacy identity + sticky blackout).
+                if (panicButtonModule) {
+                    LOG_INFO("7x press detected — arming PanicButton");
+                    panicButtonModule->triggerPanic();
+                }
+                break;
+#endif
 #if !HAS_SCREEN
             case 4:
                 if (moduleConfig.external_notification.enabled && externalNotificationModule) {
@@ -353,4 +409,17 @@ int ButtonThread::afterLightSleep(esp_sleep_wakeup_cause_t cause)
 void ButtonThread::storeClickCount()
 {
     multipressClickCount = userButton.getNumberClicks();
+}
+
+void ButtonThread::pollOnce()
+{
+    // Tick the OneButton state machine on the priority-10 input task so that
+    // GPIO transition timing is captured correctly even when the main loop is
+    // blocked. Any callbacks (attachClick / attachLongPressStart / ...) just
+    // set btnEvent; the main-loop runOnce() drains it and fires observers.
+    userButton.tick();
+    // Wake the main loop so the btnEvent drain (and any subsequent tick we
+    // need for held-button classification) happens promptly.
+    setIntervalFromNow(0);
+    concurrency::mainDelay.interrupt();
 }

@@ -80,7 +80,7 @@ void InkHUD::TipsApplet::onRender(bool full)
             drawBullet("- set timezone");
 
         cursorY += fontSmall.lineHeight() / 2;
-        drawBullet("More info at meshtastic.org");
+        drawBullet("More info at officialmesh.org");
 
         printAt(0, Y(1.0), continuePrompt, LEFT, BOTTOM);
     } break;
@@ -245,37 +245,22 @@ void InkHUD::TipsApplet::renderT5S3ButtonsTip()
 // Didn't want to clutter up the switch in onRender too much
 void InkHUD::TipsApplet::renderWelcome()
 {
-    uint16_t padW = X(0.05);
-
     // Detect portrait orientation
     bool portrait = height() > width();
 
-    // Block 1 - logo & title
+    // Block 1 - brand & url
     // ========================
 
-    // Logo size
-    uint16_t logoWLimit = portrait ? X(0.5) : X(0.3);
-    uint16_t logoHLimit = portrait ? Y(0.25) : Y(0.3);
-    uint16_t logoW = getLogoWidth(logoWLimit, logoHLimit);
-    uint16_t logoH = getLogoHeight(logoWLimit, logoHLimit);
-
-    // Title size
-    setFont(fontMedium);
-    std::string title;
-    if (width() >= 200) // Future proofing: hide if *tiny* display
-        title = "meshtastic.org";
-    uint16_t titleW = getTextWidth(title);
-
-    // Center the block
-    // Desired effect: equal margin from display edge for logo left and title right
     int16_t block1Y = portrait ? Y(0.2) : Y(0.3);
-    int16_t block1CX = X(0.5) + (logoW / 2) - (titleW / 2);
-    int16_t logoCX = block1CX - (logoW / 2) - (padW / 2);
-    int16_t titleCX = block1CX + (titleW / 2) + (padW / 2);
 
-    // Draw block
-    drawLogo(logoCX, block1Y, logoW, logoH);
-    printAt(titleCX, block1Y, title, CENTER, MIDDLE);
+    setFont(fontLarge);
+    printAt(X(0.5), block1Y, "Official Mesh", CENTER, MIDDLE);
+
+    if (width() >= 200) { // Future proofing: hide url if *tiny* display
+        setFont(fontMedium);
+        int16_t urlY = block1Y + fontLarge.lineHeight() / 2 + fontMedium.lineHeight() / 2;
+        printAt(X(0.5), urlY, "officialmesh.org", CENTER, MIDDLE);
+    }
 
     // Block 2 - subtitle
     // =======================

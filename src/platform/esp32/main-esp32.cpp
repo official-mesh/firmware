@@ -59,12 +59,18 @@ void updateBatteryLevel(uint8_t level) {}
 
 void getMacAddr(uint8_t *dmac)
 {
+#ifdef CUSTOM_MAC_ADDR
+    // Custom MAC address override
+    const uint8_t customMac[6] = CUSTOM_MAC_ADDR;
+    memcpy(dmac, customMac, 6);
+#else
 #if defined(CONFIG_IDF_TARGET_ESP32C6) && defined(CONFIG_SOC_IEEE802154_SUPPORTED)
     auto res = esp_base_mac_addr_get(dmac);
     assert(res == ESP_OK);
 #else
     auto res = esp_efuse_mac_get_default(dmac);
     assert(res == ESP_OK);
+#endif
 #endif
 }
 
