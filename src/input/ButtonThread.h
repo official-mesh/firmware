@@ -46,12 +46,18 @@ struct ButtonConfig {
 #define BUTTON_LEADUP_MS 2200 // Play lead-up sound after 2.5 seconds of holding
 #endif
 
-class ButtonThread : public Observable<const InputEvent *>, public concurrency::OSThread
+class ButtonThread : public Observable<const InputEvent *>, public concurrency::OSThread, public InputPollable
 {
   public:
     const char *_originName;
     static const uint32_t c_holdOffTime = 30000; // hold off 30s after boot
     bool initButton(const ButtonConfig &config);
+
+    // Called from InputBroker::pollSoonWorker (FreeRTOS priority 10) when the
+    // GPIO ISR requests a poll. Advances the OneButton state machine without
+    // racing the main-loop tick; observer/audio/edge work still happens in
+    // runOnce() on the main loop.
+    void pollOnce() override;
 
     enum ButtonEventType {
         BUTTON_EVENT_NONE,

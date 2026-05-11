@@ -25,6 +25,7 @@
 #include "mesh/generated/meshtastic/deviceonly_legacy.pb.h"
 #include "meshUtils.h"
 #include "modules/NeighborInfoModule.h"
+#include "modules/NodeInfoModule.h"
 #include <ErriezCRC32.h>
 #include <algorithm>
 #include <pb_decode.h>
@@ -55,6 +56,86 @@
 #include <bluefruit.h>
 #include <utility/bonding.h>
 #endif
+
+// ---------------------------------------------------------------------------
+// NRF52 (and any FSCom platform) privacy state file helpers
+// Stores the small privacy-mode key/value state that ESP32 keeps in NVS.
+// File: /prefs/privacy.dat  –  raw fixed-size binary struct.
+// ---------------------------------------------------------------------------
+#if defined(ARCH_NRF52) && defined(FSCom)
+static const char *privacyStateFileName = "/prefs/privacy.dat";
+static constexpr uint32_t PRIVACY_STATE_MAGIC = 0x50524956u; // 'P','R','I','V'
+static constexpr uint8_t PRIVACY_STATE_VER_1 = 1; // original version
+static constexpr uint8_t PRIVACY_STATE_VER_2 = 2; // added origGpsMode
+static constexpr uint8_t PRIVACY_STATE_VER_3 = 3; // added hopWeights
+static constexpr uint8_t PRIVACY_STATE_VER_4 = 4; // added macAddr
+static constexpr uint8_t PRIVACY_STATE_VER_5 = 5; // added rawRecvEnabled
+static constexpr uint8_t PRIVACY_STATE_VER_6 = 6; // added relayAttribWindowSecs
+static constexpr uint8_t PRIVACY_STATE_VER   = 7; // added origLongName/origShortName/hasOrigNames
+
+
+struct PrivacyStateBin {
+    uint32_t magic;
+    uint8_t version;
+    uint8_t enabled;      // 1 if privacy mode is active
+    uint8_t namesGen;     // 1 if randomised names have been written for this nodeNum
+    uint8_t hwModel;      // stored random hw_model (0 = not yet assigned)
+    uint32_t nodeNum;     // stored privacy node number (0 = not yet assigned)
+    uint8_t origPubKey[32];  // backup of original public key
+    uint8_t origPrivKey[32]; // backup of original private key
+    uint8_t hasOrigKeys;  // 1 if origPubKey/origPrivKey are valid
+    uint8_t origGpsMode;  // gps_mode saved before privacy mode forced it off (v2+)
+    uint8_t hopWeights[4]; // probability weights for apparent hops consumed {0,1,2,3} (v3+)
+    uint8_t macAddr[6];    // persisted random MAC address for privacy identity (v4+)
+    uint8_t rawRecvEnabled; // 1 if RawRecvModule observation stream is enabled (v5+)
+    uint16_t relayAttribWindowSecs; // relay-attribution sampling window, seconds; 0 disables (v6+)
+    char origLongName[40]; // backup of owner.long_name from before privacy was enabled (v7+)
+    char origShortName[5]; // backup of owner.short_name from before privacy was enabled (v7+)
+    uint8_t hasOrigNames;  // 1 if origLongName/origShortName are valid (v7+)
+};
+
+static bool privacyStateLoad(PrivacyStateBin &s)
+{
+    memset(&s, 0, sizeof(s));
+    // Default origGpsMode to ENABLED so that disabling privacy restores GPS as expected
+    // when migrating from a v1 file that predates this field.
+    s.origGpsMode = (uint8_t)meshtastic_Config_PositionConfig_GpsMode_ENABLED;
+    concurrency::LockGuard g(spiLock);
+    auto f = FSCom.open(privacyStateFileName, FILE_O_READ);
+    if (!f)
+        return false;
+    // Read up to sizeof(s) bytes — a v1 file is smaller; extra bytes stay zeroed.
+    size_t n = f.read((uint8_t *)&s, sizeof(s));
+    f.close();
+    if (n < offsetof(PrivacyStateBin, origGpsMode) || s.magic != PRIVACY_STATE_MAGIC)
+        return false;
+    // Accept v1–v7 (newer fields stay zeroed for older files)
+    if (s.version != PRIVACY_STATE_VER_1 && s.version != PRIVACY_STATE_VER_2 &&
+        s.version != PRIVACY_STATE_VER_3 && s.version != PRIVACY_STATE_VER_4 &&
+        s.version != PRIVACY_STATE_VER_5 && s.version != PRIVACY_STATE_VER_6 &&
+        s.version != PRIVACY_STATE_VER)
+        return false;
+    return true;
+}
+
+static bool privacyStateSave(const PrivacyStateBin &s)
+{
+    concurrency::LockGuard g(spiLock);
+    FSCom.remove(privacyStateFileName); // NRF52 InternalFS requires remove before overwrite
+    auto f = FSCom.open(privacyStateFileName, FILE_O_WRITE);
+    if (!f)
+        return false;
+    f.write((const uint8_t *)&s, sizeof(s));
+    f.close();
+    return true;
+}
+
+static void privacyStateClear()
+{
+    concurrency::LockGuard g(spiLock);
+    FSCom.remove(privacyStateFileName);
+}
+#endif // ARCH_NRF52 && FSCom
 
 #if defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_WIFI
 #include <MeshtasticOTA.h>
@@ -259,6 +340,23 @@ uint32_t radioGeneration;
 // FIXME - move this somewhere else
 extern void getMacAddr(uint8_t *dmac);
 
+// True iff `name` exactly matches the legacy auto-generated default long_name
+// "Meshtastic XXXX" — 11-char prefix + 4 lowercase hex digits, total length 15.
+// Used to safely migrate pre-rebrand defaults without touching user-customized names.
+static bool isLegacyDefaultLongName(const char *name)
+{
+    if (!name || strlen(name) != 15)
+        return false;
+    if (memcmp(name, "Meshtastic ", 11) != 0)
+        return false;
+    for (int i = 11; i < 15; i++) {
+        char c = name[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return false;
+    }
+    return true;
+}
+
 /**
  *
  * Normally userids are unique and start with +country code to look like Signal phone numbers.
@@ -332,12 +430,177 @@ NodeDB::NodeDB()
     // keep using that nodenum forever. Crummy guess at our nodenum (but we will check against the nodedb to avoid conflicts)
     pickNewNodeNum();
 
+    // Regenerate names if in privacy mode
+#ifdef RANDOM_NODE_ID
+    snprintf(owner.long_name, sizeof(owner.long_name), "Official Mesh %04x", getNodeNum() & 0x0ffff);
+    snprintf(owner.short_name, sizeof(owner.short_name), "%04x", getNodeNum() & 0x0ffff);
+    snprintf(owner.id, sizeof(owner.id), "!%08x", getNodeNum());
+    LOG_INFO("Privacy mode: regenerated names for node ID 0x%x", getNodeNum());
+#else
+    #ifdef ARCH_ESP32
+    {
+        Preferences prefsName;
+        prefsName.begin("meshtastic", false);
+        bool runtimePrivacyName = prefsName.getBool("privacyMode", false);
+        bool privacyNamesGenerated = prefsName.getBool("privacyNamesGen", false);
+
+        if (runtimePrivacyName && !privacyNamesGenerated) {
+            // Only regenerate names when first entering privacy mode
+            snprintf(owner.long_name, sizeof(owner.long_name), "Official Mesh %04x", getNodeNum() & 0x0ffff);
+            snprintf(owner.short_name, sizeof(owner.short_name), "%04x", getNodeNum() & 0x0ffff);
+            snprintf(owner.id, sizeof(owner.id), "!%08x", getNodeNum());
+            prefsName.putBool("privacyNamesGen", true);
+            LOG_INFO("Runtime privacy mode: regenerated names for node ID 0x%x", getNodeNum());
+        } else if (runtimePrivacyName) {
+            // Privacy mode active, names already generated - just fix owner.id to match current node num
+            snprintf(owner.id, sizeof(owner.id), "!%08x", getNodeNum());
+        }
+        prefsName.end();
+    }
+    #elif defined(ARCH_NRF52)
+    {
+        PrivacyStateBin ps;
+        if (privacyStateLoad(ps) && ps.enabled) {
+            if (!ps.namesGen) {
+                snprintf(owner.long_name, sizeof(owner.long_name), "Official Mesh %04x", getNodeNum() & 0x0ffff);
+                snprintf(owner.short_name, sizeof(owner.short_name), "%04x", getNodeNum() & 0x0ffff);
+                snprintf(owner.id, sizeof(owner.id), "!%08x", getNodeNum());
+                ps.namesGen = 1;
+                privacyStateSave(ps);
+                LOG_INFO("Runtime privacy mode (NRF52): generated names for node ID 0x%x", getNodeNum());
+            } else {
+                // Keep names stable; only refresh id to match current node num
+                snprintf(owner.id, sizeof(owner.id), "!%08x", getNodeNum());
+            }
+        }
+    }
+    #endif
+#endif
+
     // Set our board type so we can share it with others
+#ifdef RANDOM_NODE_ID
+    // Pick a random hardware model for privacy (1-124, skip UNSET=0 and PRIVATE_HW=255)
+    owner.hw_model = (meshtastic_HardwareModel)random(1, 125);
+    LOG_INFO("Using random hardware model %d for privacy mode", owner.hw_model);
+#else
+    bool runtimePrivacy = false;
+    #ifdef ARCH_ESP32
+    {
+        Preferences prefs;
+        prefs.begin("meshtastic", true);
+        runtimePrivacy = prefs.getBool("privacyMode", false);
+        prefs.end();
+    }
+    if (runtimePrivacy) {
+        // Persist random hw_model so it stays stable across reboots in privacy mode
+        Preferences prefsHw;
+        prefsHw.begin("meshtastic", false);
+        uint8_t storedHwModel = prefsHw.getUChar("privacyHwModel", 0);
+        if (storedHwModel == 0) {
+            storedHwModel = (uint8_t)random(1, 125);
+            prefsHw.putUChar("privacyHwModel", storedHwModel);
+        }
+        owner.hw_model = (meshtastic_HardwareModel)storedHwModel;
+        LOG_INFO("Using privacy hardware model %d", owner.hw_model);
+
+        // Load hop-obfuscation weights (stored as 4 bytes; zero → use defaults)
+        uint8_t w[4];
+        if (prefsHw.getBytes("privacyHopW", w, 4) == 4 && (w[0] | w[1] | w[2] | w[3]) != 0)
+            memcpy(privacyHopWeights, w, 4);
+        else
+            memcpy(privacyHopWeights, NodeDB::PRIVACY_HOP_WEIGHTS_DEFAULT, 4);
+
+        // Load relay-attribution sampling window (uint16; absent key returns default).
+        relayAttributionWindowSecs = prefsHw.getUShort("relayAttribW", RELAY_ATTRIBUTION_WINDOW_DEFAULT_SECS);
+        prefsHw.end();
+    } else {
+        owner.hw_model = HW_VENDOR;
+    }
+    #elif defined(ARCH_NRF52)
+    {
+        PrivacyStateBin ps;
+        if (privacyStateLoad(ps) && ps.enabled) {
+            runtimePrivacy = true;
+            if (ps.hwModel == 0) {
+                ps.hwModel = (uint8_t)random(1, 125);
+                privacyStateSave(ps);
+            }
+            owner.hw_model = (meshtastic_HardwareModel)ps.hwModel;
+            LOG_INFO("Using privacy hardware model %d (NRF52)", ps.hwModel);
+
+            // Load hop weights; all-zero (v1/v2 file or unset) → use defaults
+            if ((ps.hopWeights[0] | ps.hopWeights[1] | ps.hopWeights[2] | ps.hopWeights[3]) != 0)
+                memcpy(privacyHopWeights, ps.hopWeights, 4);
+            else
+                memcpy(privacyHopWeights, NodeDB::PRIVACY_HOP_WEIGHTS_DEFAULT, 4);
+
+            // v6+: relay-attribution window. Older files leave this field zeroed; treat the
+            // sentinel "0xFFFF means unset" so a real "0 = disabled" can be set explicitly later.
+            // For older files, fall back to the default; v6+ stores the actual value (including 0).
+            if (ps.version >= PRIVACY_STATE_VER)
+                relayAttributionWindowSecs = ps.relayAttribWindowSecs;
+            else
+                relayAttributionWindowSecs = RELAY_ATTRIBUTION_WINDOW_DEFAULT_SECS;
+        } else {
+            owner.hw_model = HW_VENDOR;
+        }
+    }
+    #else
     owner.hw_model = HW_VENDOR;
+    #endif
+#endif
     // Ensure user (nodeinfo) role is set to whatever we're configured to
     owner.role = config.device.role;
     // Ensure macaddr is set to our macaddr as it will be copied in our info below
     memcpy(owner.macaddr, ourMacAddr, sizeof(owner.macaddr));
+#ifdef RANDOM_NODE_ID
+    // Compile-time privacy: randomize macaddr and uptime offset
+    for (int i = 0; i < 6; i++) owner.macaddr[i] = (uint8_t)random(0, 256);
+    owner.macaddr[0] = (owner.macaddr[0] & 0xFE) | 0x02; // locally administered unicast
+    privacyUptimeOffsetSecs = (uint32_t)random(1, 30L * 24 * 3600);
+#else
+    if (runtimePrivacy) {
+        // Load persisted privacy MAC; generate and persist a fresh one if absent or all-zero.
+        static const uint8_t zeroMac[6] = {};
+#ifdef ARCH_ESP32
+        {
+            uint8_t storedMac[6] = {};
+            Preferences macPrefs;
+            macPrefs.begin("meshtastic", true);
+            size_t macLen = macPrefs.getBytes("privacyMac", storedMac, 6);
+            macPrefs.end();
+            if (macLen == 6 && memcmp(storedMac, zeroMac, 6) != 0) {
+                memcpy(owner.macaddr, storedMac, 6);
+            } else {
+                for (int i = 0; i < 6; i++) owner.macaddr[i] = (uint8_t)random(0, 256);
+                owner.macaddr[0] = (owner.macaddr[0] & 0xFE) | 0x02; // locally administered unicast
+                Preferences macPrefsW;
+                macPrefsW.begin("meshtastic", false);
+                macPrefsW.putBytes("privacyMac", owner.macaddr, 6);
+                macPrefsW.end();
+            }
+        }
+#elif defined(ARCH_NRF52)
+        {
+            PrivacyStateBin ps;
+            if (privacyStateLoad(ps) && memcmp(ps.macAddr, zeroMac, 6) != 0) {
+                memcpy(owner.macaddr, ps.macAddr, 6);
+            } else {
+                for (int i = 0; i < 6; i++) owner.macaddr[i] = (uint8_t)random(0, 256);
+                owner.macaddr[0] = (owner.macaddr[0] & 0xFE) | 0x02;
+                if (privacyStateLoad(ps)) {
+                    memcpy(ps.macAddr, owner.macaddr, 6);
+                    privacyStateSave(ps);
+                }
+            }
+        }
+#else
+        for (int i = 0; i < 6; i++) owner.macaddr[i] = (uint8_t)random(0, 256);
+        owner.macaddr[0] = (owner.macaddr[0] & 0xFE) | 0x02;
+#endif
+        privacyUptimeOffsetSecs = (uint32_t)random(1, 30L * 24 * 3600);
+    }
+#endif
     // Ensure owner.id is always derived from the node number
     snprintf(owner.id, sizeof(owner.id), "!%08x", getNodeNum());
 
@@ -353,7 +616,70 @@ NodeDB::NodeDB()
     if (!owner.is_licensed && config.lora.region != meshtastic_Config_LoRaConfig_RegionCode_UNSET) {
         bool keygenSuccess = false;
         keyIsLowEntropy = checkLowEntropyPublicKey(config.security.public_key);
-        if (config.security.private_key.size == 32 && !keyIsLowEntropy) {
+#ifdef RANDOM_NODE_ID
+        // Always generate new keypair with random node ID for privacy
+        crypto->generateKeyPair(config.security.public_key.bytes, config.security.private_key.bytes);
+        keygenSuccess = true;
+        LOG_INFO("Generated ephemeral keypair for privacy mode");
+#else
+        // runtimePrivacy already determined above in the hw_model block
+        if (runtimePrivacy) {
+            #ifdef ARCH_ESP32
+            {
+                // Ensure original keypair is backed up before generating privacy keypair
+                Preferences prefsKey;
+                prefsKey.begin("meshtastic", false);
+                if (prefsKey.getBytes("origPrivKey", nullptr, 0) == 0 &&
+                    config.security.private_key.size == 32 && !keyIsLowEntropy) {
+                    prefsKey.putBytes("origPubKey", config.security.public_key.bytes, config.security.public_key.size);
+                    prefsKey.putBytes("origPrivKey", config.security.private_key.bytes, config.security.private_key.size);
+                    LOG_INFO("Backed up original keypair before privacy keygen");
+                }
+                bool hasBackup = prefsKey.getBytes("origPrivKey", nullptr, 0) > 0;
+                prefsKey.end();
+
+                if (hasBackup && config.security.private_key.size == 32 && !keyIsLowEntropy) {
+                    // Reuse existing privacy keypair
+                    if (crypto->regeneratePublicKey(config.security.public_key.bytes, config.security.private_key.bytes)) {
+                        keygenSuccess = true;
+                        LOG_INFO("Reusing existing keypair for runtime privacy mode");
+                    }
+                }
+                if (!keygenSuccess) {
+                    crypto->generateKeyPair(config.security.public_key.bytes, config.security.private_key.bytes);
+                    keygenSuccess = true;
+                    LOG_INFO("Generated new keypair for runtime privacy mode");
+                }
+            }
+            #elif defined(ARCH_NRF52)
+            {
+                PrivacyStateBin ps;
+                bool loaded = privacyStateLoad(ps);
+                // Back up original keypair on first enable
+                if (loaded && ps.enabled && !ps.hasOrigKeys &&
+                    config.security.private_key.size == 32 && !keyIsLowEntropy) {
+                    memcpy(ps.origPubKey, config.security.public_key.bytes, 32);
+                    memcpy(ps.origPrivKey, config.security.private_key.bytes, 32);
+                    ps.hasOrigKeys = 1;
+                    privacyStateSave(ps);
+                    LOG_INFO("Backed up original keypair before privacy keygen (NRF52)");
+                }
+                bool hasBackup = (loaded && ps.enabled && ps.hasOrigKeys);
+                if (hasBackup && config.security.private_key.size == 32 && !keyIsLowEntropy) {
+                    // Reuse existing privacy keypair
+                    if (crypto->regeneratePublicKey(config.security.public_key.bytes, config.security.private_key.bytes)) {
+                        keygenSuccess = true;
+                        LOG_INFO("Reusing existing keypair for runtime privacy mode (NRF52)");
+                    }
+                }
+                if (!keygenSuccess) {
+                    crypto->generateKeyPair(config.security.public_key.bytes, config.security.private_key.bytes);
+                    keygenSuccess = true;
+                    LOG_INFO("Generated new keypair for runtime privacy mode (NRF52)");
+                }
+            }
+            #endif
+        } else if (config.security.private_key.size == 32 && !keyIsLowEntropy) {
             if (crypto->regeneratePublicKey(config.security.public_key.bytes, config.security.private_key.bytes)) {
                 keygenSuccess = true;
             }
@@ -361,6 +687,7 @@ NodeDB::NodeDB()
             crypto->generateKeyPair(config.security.public_key.bytes, config.security.private_key.bytes);
             keygenSuccess = true;
         }
+#endif
         if (keygenSuccess) {
             config.security.public_key.size = 32;
             config.security.private_key.size = 32;
@@ -1377,7 +1704,7 @@ void NodeDB::installDefaultDeviceState()
 #ifdef USERPREFS_CONFIG_OWNER_LONG_NAME
     snprintf(owner.long_name, sizeof(owner.long_name), (const char *)USERPREFS_CONFIG_OWNER_LONG_NAME);
 #else
-    snprintf(owner.long_name, sizeof(owner.long_name), "Meshtastic %04x", getNodeNum() & 0x0ffff);
+    snprintf(owner.long_name, sizeof(owner.long_name), "Official Mesh %04x", getNodeNum() & 0x0ffff);
 #endif
 #ifdef USERPREFS_CONFIG_OWNER_SHORT_NAME
     snprintf(owner.short_name, sizeof(owner.short_name), (const char *)USERPREFS_CONFIG_OWNER_SHORT_NAME);
@@ -1400,10 +1727,57 @@ void NodeDB::pickNewNodeNum()
 {
     NodeNum nodeNum = myNodeInfo.my_node_num;
     getMacAddr(ourMacAddr); // Make sure ourMacAddr is set
-    if (nodeNum == 0) {
+#ifdef RANDOM_NODE_ID
+    // Always pick a new random node ID for privacy
+    nodeNum = random(NUM_RESERVED, LONG_MAX);
+    LOG_INFO("Generated random node ID for privacy mode: 0x%x", nodeNum);
+#else
+    // Check if runtime privacy mode is enabled
+#ifdef ARCH_ESP32
+    Preferences prefs;
+    prefs.begin("meshtastic", false);
+    bool runtimePrivacy = prefs.getBool("privacyMode", false);
+
+    if (runtimePrivacy) {
+        // Use stored privacy node ID if it exists, otherwise generate new one
+        NodeNum storedPrivacyNum = prefs.getUInt("privacyNodeNum", 0);
+        if (storedPrivacyNum != 0) {
+            nodeNum = storedPrivacyNum;
+            LOG_INFO("Using stored privacy node ID: 0x%x", nodeNum);
+        } else {
+            // Generate new privacy node ID and store it
+            nodeNum = random(NUM_RESERVED, LONG_MAX);
+            prefs.putUInt("privacyNodeNum", nodeNum);
+            LOG_INFO("Generated new privacy node ID: 0x%x", nodeNum);
+        }
+    } else if (nodeNum == 0) {
         // Pick an initial nodenum based on the macaddr
         nodeNum = (ourMacAddr[2] << 24) | (ourMacAddr[3] << 16) | (ourMacAddr[4] << 8) | ourMacAddr[5];
     }
+    prefs.end();
+#elif defined(ARCH_NRF52)
+    {
+        PrivacyStateBin ps;
+        if (privacyStateLoad(ps) && ps.enabled) {
+            if (ps.nodeNum != 0) {
+                nodeNum = ps.nodeNum;
+                LOG_INFO("Using stored privacy node ID (NRF52): 0x%x", nodeNum);
+            } else {
+                nodeNum = random(NUM_RESERVED, LONG_MAX);
+                ps.nodeNum = nodeNum;
+                privacyStateSave(ps);
+                LOG_INFO("Generated new privacy node ID (NRF52): 0x%x", nodeNum);
+            }
+        } else if (nodeNum == 0) {
+            nodeNum = (ourMacAddr[2] << 24) | (ourMacAddr[3] << 16) | (ourMacAddr[4] << 8) | ourMacAddr[5];
+        }
+    }
+#else
+    if (nodeNum == 0) {
+        nodeNum = (ourMacAddr[2] << 24) | (ourMacAddr[3] << 16) | (ourMacAddr[4] << 8) | ourMacAddr[5];
+    }
+#endif
+#endif
 
     // Identity check via public key (or "empty slot?" when no keys yet);
     // macaddr no longer lives on the slim header.
@@ -1423,9 +1797,514 @@ void NodeDB::pickNewNodeNum()
             LOG_WARN("NOTE! Our desired nodenum 0x%x is invalid or in use, picking 0x%x", nodeNum, candidate);
         nodeNum = candidate;
     }
-    LOG_DEBUG("Use nodenum 0x%x ", nodeNum);
+    
+#ifdef ARCH_ESP32
+    // If we had to change the node number due to conflict, update stored privacy ID
+    {
+        Preferences prefs2;
+        prefs2.begin("meshtastic", false);
+        bool runtimePrivacy = prefs2.getBool("privacyMode", false);
+        NodeNum storedPrivacyNum = prefs2.getUInt("privacyNodeNum", 0);
+        if (runtimePrivacy && storedPrivacyNum != 0 && storedPrivacyNum != nodeNum) {
+            prefs2.putUInt("privacyNodeNum", nodeNum);
+            LOG_INFO("Updated stored privacy node ID due to conflict: 0x%x", nodeNum);
+        }
+        prefs2.end();
+    }
+#elif defined(ARCH_NRF52)
+    {
+        PrivacyStateBin ps;
+        if (privacyStateLoad(ps) && ps.enabled && ps.nodeNum != 0 && ps.nodeNum != nodeNum) {
+            ps.nodeNum = nodeNum;
+            privacyStateSave(ps);
+            LOG_INFO("Updated stored privacy node ID due to conflict (NRF52): 0x%x", nodeNum);
+        }
+    }
+#endif
 
+    LOG_DEBUG("Use nodenum 0x%x", nodeNum);
     myNodeInfo.my_node_num = nodeNum;
+}
+
+bool NodeDB::rotatePrivacyIdentity(NodeNum requestedNodeNum, const uint8_t *privateKey, const uint8_t *publicKey,
+                                    uint8_t requestedHwModel, const char *longName, const char *shortName,
+                                    const uint8_t *macAddr)
+{
+    // Generate new random values upfront (same on all platforms)
+    NodeNum newNodeNum;
+    if (requestedNodeNum != 0) {
+        if (requestedNodeNum <= NUM_RESERVED) {
+            LOG_WARN("rotatePrivacyIdentity: requested node num 0x%x is reserved, ignoring", requestedNodeNum);
+            return false;
+        }
+        newNodeNum = requestedNodeNum;
+    } else {
+        newNodeNum = random(NUM_RESERVED, LONG_MAX);
+    }
+    uint8_t newHwModel = (requestedHwModel != 0) ? requestedHwModel : (uint8_t)random(1, 125);
+
+    // Choose MAC: use caller-supplied if non-null and non-zero, otherwise generate random.
+    static const uint8_t zeroMac[6] = {};
+    uint8_t newMac[6];
+    if (macAddr && memcmp(macAddr, zeroMac, 6) != 0) {
+        memcpy(newMac, macAddr, 6);
+    } else {
+        for (int i = 0; i < 6; i++) newMac[i] = (uint8_t)random(0, 256);
+        newMac[0] = (newMac[0] & 0xFE) | 0x02; // locally administered unicast
+    }
+
+    // Platform-specific: verify privacy mode is enabled and persist new state
+#ifdef ARCH_ESP32
+    {
+        Preferences prefs;
+        prefs.begin("meshtastic", true);
+        bool privacyEnabled = prefs.getBool("privacyMode", false);
+        prefs.end();
+
+        if (!privacyEnabled) {
+            LOG_WARN("rotatePrivacyIdentity called but privacy mode is not enabled");
+            return false;
+        }
+
+        bool customNames = longName && longName[0] != '\0';
+        Preferences prefsW;
+        prefsW.begin("meshtastic", false);
+        prefsW.putUInt("privacyNodeNum", newNodeNum);
+        // If custom names are supplied we mark them as already generated so boot doesn't overwrite.
+        // Otherwise clear the flag so boot derives names from the new nodeNum as usual.
+        if (customNames)
+            prefsW.putBool("privacyNamesGen", true);
+        else
+            prefsW.remove("privacyNamesGen");
+        prefsW.putUChar("privacyHwModel", newHwModel);
+        prefsW.putBytes("privacyMac", newMac, 6);
+        prefsW.end();
+    }
+#elif defined(ARCH_NRF52)
+    {
+        PrivacyStateBin ps;
+        if (!privacyStateLoad(ps) || !ps.enabled) {
+            LOG_WARN("rotatePrivacyIdentity called but privacy mode is not enabled (NRF52)");
+            return false;
+        }
+        ps.nodeNum = newNodeNum;
+        ps.namesGen = (longName && longName[0] != '\0') ? 1 : 0;
+        ps.hwModel = newHwModel;
+        memcpy(ps.macAddr, newMac, 6);
+        ps.version = PRIVACY_STATE_VER;
+        privacyStateSave(ps);
+    }
+#else
+    return false;
+#endif
+
+    // Common in-memory identity update (all platforms)
+    NodeNum oldNodeNum = myNodeInfo.my_node_num;
+
+    // Remember the old number so FloodingRouter can still recognise relay echoes
+    // of packets that were sent before this rotation.
+    previousNodeNum = oldNodeNum;
+    lastRotationMs = millis();
+
+    owner.hw_model = (meshtastic_HardwareModel)newHwModel;
+
+    // Update node number and owner fields in-memory
+    myNodeInfo.my_node_num = newNodeNum;
+    if (longName && longName[0] != '\0')
+        strlcpy(owner.long_name, longName, sizeof(owner.long_name));
+    else
+        snprintf(owner.long_name, sizeof(owner.long_name), "Official Mesh %04x", newNodeNum & 0x0ffff);
+    if (shortName && shortName[0] != '\0')
+        strlcpy(owner.short_name, shortName, sizeof(owner.short_name));
+    else
+        snprintf(owner.short_name, sizeof(owner.short_name), "%04x", newNodeNum & 0x0ffff);
+    snprintf(owner.id, sizeof(owner.id), "!%08x", newNodeNum);
+
+    // Apply the chosen/generated MAC (already persisted in the platform block above).
+    memcpy(owner.macaddr, newMac, 6);
+
+    // Refresh uptime offset so reported uptime is uncorrelated with real uptime
+    privacyUptimeOffsetSecs = (uint32_t)random(1, 30L * 24 * 3600);
+
+    // Scramble the rolling packet ID counter to break sequential correlation
+    scramblePacketId();
+
+    // Use a supplied keypair if both halves are provided and non-zero; otherwise generate a fresh one.
+    static const uint8_t zeroKey[32] = {};
+    bool useSuppliedKeys = privateKey && publicKey &&
+                           memcmp(privateKey, zeroKey, 32) != 0 &&
+                           memcmp(publicKey,  zeroKey, 32) != 0;
+    if (useSuppliedKeys) {
+        memcpy(config.security.private_key.bytes, privateKey, 32);
+        memcpy(config.security.public_key.bytes,  publicKey,  32);
+    } else {
+        crypto->generateKeyPair(config.security.public_key.bytes, config.security.private_key.bytes);
+    }
+    config.security.public_key.size  = 32;
+    config.security.private_key.size = 32;
+    owner.public_key.size = 32;
+    memcpy(owner.public_key.bytes, config.security.public_key.bytes, 32);
+
+    // Persist keypair and (if custom names) device state so the full identity survives a reboot.
+    saveToDisk(SEGMENT_CONFIG);
+    if (longName && longName[0] != '\0')
+        saveToDisk(SEGMENT_DEVICESTATE);
+
+    LOG_INFO("Privacy identity rotated: 0x%x -> 0x%x", oldNodeNum, newNodeNum);
+
+    // Remove old entry and register new identity in the mesh node DB
+    removeNodeByNum(oldNodeNum);
+    updateUser(newNodeNum, owner);
+
+    // Reschedule NodeInfo broadcast to a random time within the broadcast interval
+    // to avoid a timing correlation between the rotation event and the first announcement.
+    // Also clear the reply-suppression history: an attacker who sent a crafted NodeInfo to
+    // the old identity could otherwise probe post-rotation nodes for suppressed replies to
+    // correlate old and new identities.
+    if (nodeInfoModule) {
+        nodeInfoModule->clearRecentlySeen();
+        nodeInfoModule->scheduleNodeInfoBroadcastRandom();
+    }
+
+    return true;
+}
+
+void NodeDB::setPrivacyHopWeights(const uint8_t weights[4])
+{
+    memcpy(privacyHopWeights, weights, 4);
+#ifdef ARCH_ESP32
+    Preferences prefs;
+    prefs.begin("meshtastic", false);
+    prefs.putBytes("privacyHopW", weights, 4);
+    prefs.end();
+#elif defined(ARCH_NRF52)
+    PrivacyStateBin ps;
+    if (privacyStateLoad(ps) && ps.enabled) {
+        memcpy(ps.hopWeights, weights, 4);
+        ps.version = PRIVACY_STATE_VER;
+        privacyStateSave(ps);
+    }
+#endif
+}
+
+void NodeDB::setRelayAttributionWindowSecs(uint16_t secs)
+{
+    relayAttributionWindowSecs = secs;
+#ifdef ARCH_ESP32
+    Preferences prefs;
+    prefs.begin("meshtastic", false);
+    prefs.putUShort("relayAttribW", secs);
+    prefs.end();
+#elif defined(ARCH_NRF52)
+    PrivacyStateBin ps;
+    if (privacyStateLoad(ps) && ps.enabled) {
+        ps.relayAttribWindowSecs = secs;
+        ps.version = PRIVACY_STATE_VER;
+        privacyStateSave(ps);
+    }
+#endif
+}
+
+uint8_t NodeDB::sampleRelayAttributionByte()
+{
+    if (relayAttributionWindowSecs == 0)
+        return 0;
+
+    const uint8_t ourLow = getLastByteOfNodeNum(getNodeNum());
+    const bool excludePrev = (previousNodeNum != 0) && ((millis() - lastRotationMs) < PREVIOUS_NODENUM_GRACE_MS);
+    const uint8_t prevLow = excludePrev ? getLastByteOfNodeNum(previousNodeNum) : 0;
+    const uint32_t now = getTime();
+
+    // Reservoir sample (algorithm R) so we get a uniform draw in a single pass without
+    // allocating a candidate buffer.
+    uint8_t chosen = 0;
+    uint32_t seen = 0;
+    const size_t n = getNumMeshNodes();
+    for (size_t i = 0; i < n; i++) {
+        const meshtastic_NodeInfoLite *node = getMeshNodeByIndex(i);
+        if (!node || node->num == 0 || node->num == getNodeNum())
+            continue;
+        if (node->last_heard == 0)
+            continue;
+        const uint32_t age = (now > node->last_heard) ? (now - node->last_heard) : 0;
+        if (age > relayAttributionWindowSecs)
+            continue;
+        const uint8_t low = getLastByteOfNodeNum(node->num);
+        if (low == ourLow)
+            continue;
+        if (excludePrev && low == prevLow)
+            continue;
+
+        seen++;
+        if ((uint32_t)random(0, seen) == 0)
+            chosen = low;
+    }
+    return chosen; // 0 if pool empty
+}
+
+bool NodeDB::isPrivacyModeEnabled()
+{
+    if (cachedPrivacyModeEnabled >= 0)
+        return cachedPrivacyModeEnabled != 0;
+
+#ifdef ARCH_ESP32
+    Preferences prefs;
+    prefs.begin("meshtastic", true);
+    bool enabled = prefs.getBool("privacyMode", false);
+    prefs.end();
+#elif defined(ARCH_NRF52)
+    PrivacyStateBin ps;
+    bool enabled = privacyStateLoad(ps) && ps.enabled;
+#else
+    bool enabled = false;
+#endif
+
+    cachedPrivacyModeEnabled = enabled ? 1 : 0;
+    return enabled;
+}
+
+bool NodeDB::isRawRecvEnabled()
+{
+#ifdef ARCH_ESP32
+    Preferences prefs;
+    prefs.begin("meshtastic", true);
+    bool enabled = prefs.getBool("rawRecv", false);
+    prefs.end();
+    return enabled;
+#elif defined(ARCH_NRF52) && defined(FSCom)
+    PrivacyStateBin ps;
+    // rawRecvEnabled was added in v5.  privacyStateLoad() accepts older versions
+    // and leaves newer fields zero-initialised, so this reads as false on migration.
+    return privacyStateLoad(ps) && ps.rawRecvEnabled;
+#else
+    return false;
+#endif
+}
+
+void NodeDB::setRawRecvEnabled(bool enabled)
+{
+#ifdef ARCH_ESP32
+    Preferences prefs;
+    prefs.begin("meshtastic", false);
+    prefs.putBool("rawRecv", enabled);
+    prefs.end();
+#elif defined(ARCH_NRF52) && defined(FSCom)
+    PrivacyStateBin ps;
+    if (!privacyStateLoad(ps)) {
+        // No existing state — initialise a fresh record so the file exists after save.
+        memset(&ps, 0, sizeof(ps));
+        ps.magic       = PRIVACY_STATE_MAGIC;
+        ps.origGpsMode = (uint8_t)meshtastic_Config_PositionConfig_GpsMode_ENABLED;
+    }
+    ps.version        = PRIVACY_STATE_VER;
+    ps.rawRecvEnabled = enabled ? 1 : 0;
+    privacyStateSave(ps);
+#else
+    (void)enabled;
+#endif
+}
+
+bool NodeDB::enablePrivacyMode()
+{
+    if (isPrivacyModeEnabled())
+        return false; // already enabled, nothing to do
+    // Eagerly flip the cache so any read between persistence and reboot sees the
+    // new state — the in-flight identity rotation already needs privacy semantics.
+    cachedPrivacyModeEnabled = 1;
+
+#ifdef ARCH_ESP32
+    {
+        Preferences prefs;
+        prefs.begin("meshtastic", false);
+        prefs.putBool("privacyMode", true);
+        // Save current GPS mode so it can be restored on disable
+        prefs.putUChar("privacyOrigGps", (uint8_t)config.position.gps_mode);
+        // Back up current keypair so it can be restored on disable
+        prefs.putBytes("origPubKey", config.security.public_key.bytes, config.security.public_key.size);
+        prefs.putBytes("origPrivKey", config.security.private_key.bytes, config.security.private_key.size);
+        // Back up owner names so the device can revert to its real identity on disable.
+        // Without this, the random "Official Mesh xxxx" / "xxxx" names assigned on first privacy
+        // boot get saved to devicestate and there's no way to restore the originals.
+        prefs.putString("origLongN", owner.long_name);
+        prefs.putString("origShortN", owner.short_name);
+        // Clear cached privacy identity so it regenerates fresh on next boot
+        prefs.remove("privacyNodeNum");
+        prefs.remove("privacyNamesGen");
+        prefs.remove("privacyHwModel");
+        prefs.remove("privacyMac");
+        prefs.end();
+    }
+    // Immediately apply random MAC and hw_model so NodeInfo broadcasts during the
+    // pre-reboot window don't expose the real hardware identity.
+    for (int i = 0; i < 6; i++) owner.macaddr[i] = (uint8_t)random(0, 256);
+    owner.macaddr[0] = (owner.macaddr[0] & 0xFE) | 0x02; // locally administered unicast
+    owner.hw_model = (meshtastic_HardwareModel)random(1, 125);
+    // Force GPS off — only fixed position is allowed while privacy mode is active
+    if (config.position.gps_mode != meshtastic_Config_PositionConfig_GpsMode_DISABLED) {
+        int origMode = (int)config.position.gps_mode;
+        config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_DISABLED;
+        saveToDisk(SEGMENT_CONFIG);
+        LOG_INFO("Privacy mode: GPS disabled (was %d)", origMode);
+    }
+    LOG_INFO("Privacy mode enabled via API");
+    return true;
+#elif defined(ARCH_NRF52)
+    {
+        PrivacyStateBin ps;
+        memset(&ps, 0, sizeof(ps));
+        ps.magic = PRIVACY_STATE_MAGIC;
+        ps.version = PRIVACY_STATE_VER;
+        ps.enabled = 1;
+        ps.hasOrigKeys = 1;
+        ps.origGpsMode = (uint8_t)config.position.gps_mode;
+        // Back up current keypair
+        memcpy(ps.origPubKey, config.security.public_key.bytes,
+               config.security.public_key.size < 32 ? config.security.public_key.size : 32);
+        memcpy(ps.origPrivKey, config.security.private_key.bytes,
+               config.security.private_key.size < 32 ? config.security.private_key.size : 32);
+        // Back up owner names so the device can revert to its real identity on disable.
+        strlcpy(ps.origLongName,  owner.long_name,  sizeof(ps.origLongName));
+        strlcpy(ps.origShortName, owner.short_name, sizeof(ps.origShortName));
+        ps.hasOrigNames = 1;
+        // nodeNum / hwModel / namesGen / macAddr left as 0 — generated fresh on next boot
+        privacyStateSave(ps);
+        // Immediately apply random MAC and hw_model so NodeInfo broadcasts during the
+        // pre-reboot window don't expose the real hardware identity.
+        for (int i = 0; i < 6; i++) owner.macaddr[i] = (uint8_t)random(0, 256);
+        owner.macaddr[0] = (owner.macaddr[0] & 0xFE) | 0x02;
+        owner.hw_model = (meshtastic_HardwareModel)random(1, 125);
+        // Force GPS off — only fixed position is allowed while privacy mode is active
+        if (config.position.gps_mode != meshtastic_Config_PositionConfig_GpsMode_DISABLED) {
+            config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_DISABLED;
+            saveToDisk(SEGMENT_CONFIG);
+            LOG_INFO("Privacy mode: GPS disabled (was %d)", (int)ps.origGpsMode);
+        }
+        LOG_INFO("Privacy mode enabled via API (NRF52)");
+        return true;
+    }
+#else
+    return false;
+#endif
+}
+
+bool NodeDB::disablePrivacyMode()
+{
+    if (!isPrivacyModeEnabled())
+        return false; // already disabled, nothing to do
+    cachedPrivacyModeEnabled = 0;
+
+#ifdef ARCH_ESP32
+    {
+        Preferences prefs;
+        prefs.begin("meshtastic", false);
+        // Verify both halves of the key backup are present and full-size BEFORE doing anything
+        // destructive. If either is missing or short, we can't restore the original identity, and
+        // wiping the backup keys + flipping `privacyMode` to false would strand the device on its
+        // privacy keypair forever. Bail out, leaving NVS untouched, so the caller (PrivacyModeModule)
+        // sees the false return and can keep the device in privacy mode rather than reboot into a
+        // half-disabled state.
+        uint8_t privBuf[32];
+        uint8_t pubBuf[32];
+        const bool privOk = prefs.getBytes("origPrivKey", privBuf, 32) == 32;
+        const bool pubOk  = prefs.getBytes("origPubKey",  pubBuf,  32) == 32;
+        if (!privOk || !pubOk) {
+            LOG_ERROR("Privacy mode disable aborted: origPrivKey/origPubKey missing or wrong size "
+                      "(priv=%d pub=%d). Leaving NVS intact so the original identity can still be "
+                      "recovered manually.", (int)privOk, (int)pubOk);
+            prefs.end();
+            return false;
+        }
+        memcpy(config.security.private_key.bytes, privBuf, 32);
+        config.security.private_key.size = 32;
+        memcpy(config.security.public_key.bytes,  pubBuf,  32);
+        config.security.public_key.size  = 32;
+        // Refresh in-memory owner.public_key now so any NodeInfo broadcast in the 3-second pre-reboot
+        // window already reports the original key, instead of the stale privacy key still cached in
+        // owner from the keygen block on the privacy-mode boot.
+        owner.public_key.size = 32;
+        memcpy(owner.public_key.bytes, pubBuf, 32);
+        // Restore owner names. Older firmware did not back these up, so fall back to leaving the
+        // current names if no backup exists; an existing-but-empty long_name backup would clobber
+        // the only identity the device has, so guard on non-empty.
+        bool namesRestored = false;
+        char longBuf[sizeof(owner.long_name)] = {0};
+        char shortBuf[sizeof(owner.short_name)] = {0};
+        size_t longLen  = prefs.getString("origLongN",  longBuf,  sizeof(longBuf));
+        size_t shortLen = prefs.getString("origShortN", shortBuf, sizeof(shortBuf));
+        if (longLen > 0 && longBuf[0] != '\0') {
+            strlcpy(owner.long_name, longBuf, sizeof(owner.long_name));
+            namesRestored = true;
+        }
+        if (shortLen > 0 && shortBuf[0] != '\0') {
+            strlcpy(owner.short_name, shortBuf, sizeof(owner.short_name));
+            namesRestored = true;
+        }
+        // Restore GPS mode that was active before privacy mode was enabled
+        uint8_t origGpsMode = prefs.getUChar("privacyOrigGps",
+                                             (uint8_t)meshtastic_Config_PositionConfig_GpsMode_ENABLED);
+        config.position.gps_mode = (meshtastic_Config_PositionConfig_GpsMode)origGpsMode;
+        prefs.remove("origPubKey");
+        prefs.remove("origPrivKey");
+        prefs.remove("origLongN");
+        prefs.remove("origShortN");
+        prefs.remove("privacyNodeNum");
+        prefs.remove("privacyNamesGen");
+        prefs.remove("privacyHwModel");
+        prefs.remove("privacyMac");
+        prefs.remove("privacyOrigGps");
+        prefs.putBool("privacyMode", false);
+        prefs.end();
+        saveToDisk(SEGMENT_CONFIG);
+        if (namesRestored) {
+            // Owner is part of devicestate, not config — both segments must be persisted for the
+            // restored identity to survive the reboot.
+            saveToDisk(SEGMENT_DEVICESTATE);
+        }
+        LOG_INFO("Privacy mode disabled via API (GPS mode restored to %d, names restored=%d)",
+                 (int)origGpsMode, (int)namesRestored);
+        return true;
+    }
+#elif defined(ARCH_NRF52)
+    {
+        PrivacyStateBin ps;
+        if (!privacyStateLoad(ps) || !ps.hasOrigKeys) {
+            // Same reasoning as ESP32: refuse to flip the user out of privacy mode if we can't
+            // restore their original keypair — wiping the privacy state would strand them on the
+            // privacy keys forever.
+            LOG_ERROR("Privacy mode disable aborted (NRF52): privacy state missing or hasOrigKeys=0");
+            return false;
+        }
+        memcpy(config.security.public_key.bytes, ps.origPubKey, 32);
+        config.security.public_key.size = 32;
+        memcpy(config.security.private_key.bytes, ps.origPrivKey, 32);
+        config.security.private_key.size = 32;
+        owner.public_key.size = 32;
+        memcpy(owner.public_key.bytes, ps.origPubKey, 32);
+        bool namesRestored = false;
+        if (ps.hasOrigNames) {
+            if (ps.origLongName[0] != '\0') {
+                strlcpy(owner.long_name, ps.origLongName, sizeof(owner.long_name));
+                namesRestored = true;
+            }
+            if (ps.origShortName[0] != '\0') {
+                strlcpy(owner.short_name, ps.origShortName, sizeof(owner.short_name));
+                namesRestored = true;
+            }
+        }
+        // Restore GPS mode; origGpsMode defaults to ENABLED for v1 files (see privacyStateLoad)
+        config.position.gps_mode = (meshtastic_Config_PositionConfig_GpsMode)ps.origGpsMode;
+        privacyStateClear();
+        saveToDisk(SEGMENT_CONFIG);
+        if (namesRestored) {
+            saveToDisk(SEGMENT_DEVICESTATE);
+        }
+        LOG_INFO("Privacy mode disabled via API (NRF52, GPS mode restored to %d, names restored=%d)",
+                 (int)ps.origGpsMode, (int)namesRestored);
+        return true;
+    }
+#else
+    return false;
+#endif
 }
 
 /** Load a protobuf from a file, return LoadFileResult */
@@ -1594,12 +2473,22 @@ void NodeDB::loadFromDisk()
         // Attempt recovery of owner fields from our own NodeDB entry if available.
         meshtastic_NodeInfoLite *us = getMeshNode(getNodeNum());
         if (nodeInfoLiteHasUser(us)) {
+#ifdef RANDOM_NODE_ID
+            // Compile-time privacy: don't restore old names — regenerate based on new random node ID.
+            LOG_INFO("Privacy mode: regenerating owner names for new node ID");
+            snprintf(owner.long_name, sizeof(owner.long_name), "Official Mesh %04x", getNodeNum() & 0x0ffff);
+            snprintf(owner.short_name, sizeof(owner.short_name), "%04x", getNodeNum() & 0x0ffff);
+            snprintf(owner.id, sizeof(owner.id), "!%08x", getNodeNum());
+#else
+            // Runtime privacy: let the constructor handle name generation via privacyNamesGen flag.
+            // Restore what we can from NodeDB for now.
             LOG_WARN("Restoring owner fields (long_name/short_name/is_licensed/is_unmessagable) from NodeDB for our node 0x%08x",
                      us->num);
             memcpy(owner.long_name, us->long_name, sizeof(owner.long_name));
             owner.long_name[sizeof(owner.long_name) - 1] = '\0';
             memcpy(owner.short_name, us->short_name, sizeof(owner.short_name));
             owner.short_name[sizeof(owner.short_name) - 1] = '\0';
+#endif
             owner.is_licensed = nodeInfoLiteIsLicensed(us);
             owner.has_is_unmessagable = nodeInfoLiteHasIsUnmessagable(us);
             owner.is_unmessagable = nodeInfoLiteIsUnmessagable(us);
@@ -1609,6 +2498,34 @@ void NodeDB::loadFromDisk()
         }
     } else {
         LOG_INFO("Loaded saved devicestate version %d", devicestate.version);
+#ifdef RANDOM_NODE_ID
+        // Compile-time privacy: always regenerate names based on new random node ID
+        snprintf(owner.long_name, sizeof(owner.long_name), "Official Mesh %04x", getNodeNum() & 0x0ffff);
+        snprintf(owner.short_name, sizeof(owner.short_name), "%04x", getNodeNum() & 0x0ffff);
+        snprintf(owner.id, sizeof(owner.id), "!%08x", getNodeNum());
+#endif
+        // Runtime privacy: names were saved to device state, just use what was loaded.
+        // The constructor will handle first-time name generation via privacyNamesGen flag.
+    }
+
+    // One-time rebrand migration: rewrite the legacy auto-generated default
+    // long_name "Meshtastic XXXX" -> "Official Mesh XXXX". Only matches the exact
+    // 15-char default ("Meshtastic " + 4 lowercase hex digits) so user-customized
+    // names containing "Meshtastic" (e.g. "Meshtastic Bob's Cabin") are left alone.
+    if (isLegacyDefaultLongName(owner.long_name)) {
+        char migrated[sizeof(owner.long_name)];
+        snprintf(migrated, sizeof(migrated), "Official Mesh %s", owner.long_name + 11);
+        LOG_INFO("Rebrand migration: '%s' -> '%s'", owner.long_name, migrated);
+        strlcpy(owner.long_name, migrated, sizeof(owner.long_name));
+        // Mirror into our own NodeDB entry so the next broadcast carries the new name
+        // without waiting for a NodeInfo refresh.
+        meshtastic_NodeInfoLite *us = getMeshNode(getNodeNum());
+        if (nodeInfoLiteHasUser(us) && isLegacyDefaultLongName(us->long_name)) {
+            strlcpy(us->long_name, migrated, sizeof(us->long_name));
+            saveToDisk(SEGMENT_DEVICESTATE | SEGMENT_NODEDATABASE);
+        } else {
+            saveToDisk(SEGMENT_DEVICESTATE);
+        }
     }
 
     state = loadProto(configFileName, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig), &meshtastic_LocalConfig_msg,
@@ -1622,6 +2539,16 @@ void NodeDB::loadFromDisk()
         } else {
             LOG_INFO("Loaded saved config version %d", config.version);
         }
+    }
+
+    // Privacy mode: GPS must never be powered on while privacy is active.
+    // Enforce this defensively at every boot in case the mode was set externally
+    // (e.g. via admin API) without going through enablePrivacyMode().
+    if (isPrivacyModeEnabled() &&
+        config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED) {
+        LOG_WARN("Privacy mode active but gps_mode=ENABLED — forcing GPS off");
+        config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_DISABLED;
+        saveToDisk(SEGMENT_CONFIG);
     }
 
     // Coerce LoRa config fields derived from presets while bootstrapping.
@@ -1922,7 +2849,6 @@ bool NodeDB::saveNodeDatabaseToDisk()
 
 bool NodeDB::saveToDiskNoRetry(int saveWhat)
 {
-
     // do not try to save anything if power level is not safe. In many cases flash will be lock-protected
     // and all writes will fail anyway. Device should be sleeping at this point anyway.
     if (!powerHAL_isPowerLevelSafe()) {
@@ -2731,4 +3657,10 @@ void recordCriticalError(meshtastic_CriticalErrorCode code, uint32_t address, co
         code == meshtastic_CriticalErrorCode_FLASH_CORRUPTION_UNRECOVERABLE)
         exit(2);
 #endif
+}
+
+bool NodeDB::wasRecentlyUs(NodeNum num) const
+{
+    return previousNodeNum != 0 && num == previousNodeNum &&
+           (millis() - lastRotationMs) < PREVIOUS_NODENUM_GRACE_MS;
 }

@@ -120,6 +120,50 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     void pollMissedIrqs();
 
     /**
+     * Synchronous "blast" transmit used by the PriorityTxModule (port 364).
+     * Bypasses CAD/CSMA, the TX queue, and the rebroadcast-jitter delay —
+     * it sets the radio to TX, packs the packet once, and calls the
+     * blocking PhysicalLayer::transmit `repeats` times back-to-back, with
+     * an optional random inter-repeat delay drawn from
+     * [0, repeatJitterMs].  Optionally overrides preamble length and TX
+     * output power for the burst, restoring the configured values on
+     * exit.
+     *
+     * `powerDbm = PRIORITY_TX_POWER_USE_CONFIGURED` (0x7F) leaves the
+     * radio at its currently-configured TX power (region-cap-clamped at
+     * boot).  Any other value is passed through to the chip; the chip
+     * clamps to its own physical limits and may reject out-of-range
+     * values, in which case the burst proceeds at the existing power.
+     *
+     * Honours BlackoutModule: if a blackout is active, the call is
+     * refused (Blackout is the user's explicit "shut up now" surface and
+     * priority TX must not punch through it).  Refuses if a normal LoRa
+     * TX is already in flight (`sendingPacket != NULL`) — caller can
+     * retry once the queue drains.
+     *
+     * Returns true on success.  *outFramesSent and *outAirtimeMs report
+     * how many of the `repeats` actually went out and the total
+     * wall-clock duration of the burst (including inter-repeat delay).
+     */
+    static constexpr int8_t PRIORITY_TX_POWER_USE_CONFIGURED = 0x7F;
+    /// Behaviour flags for priorityTransmit (bit positions match the wire-format
+    /// flags byte exposed by PriorityTxModule on port 364).
+    static constexpr uint8_t PRIORITY_TX_FLAG_RESPECT_CAD = (1u << 0);       ///< pre-flight CAD probe; refuse if channel busy
+    static constexpr uint8_t PRIORITY_TX_FLAG_AUTO_PREAMBLE_MAX = (1u << 1); ///< preamble_symbols replaced with runtime-computed
+                                                                             ///< value covering MAX_LORA_PAYLOAD_LEN at current preset
+    bool priorityTransmit(meshtastic_MeshPacket *p, uint8_t repeats, uint16_t repeatJitterMs, uint16_t preambleSymbols,
+                          int8_t powerDbm, uint8_t flags, uint8_t *outFramesSent, uint32_t *outAirtimeMs);
+
+    /**
+     * True while priorityTransmit() owns the radio's preamble/power/CF.
+     * The RFFI-countermeasure dither in configHardwareForSend() consults
+     * this and stands down for the duration of the burst, so the burst's
+     * explicit overrides aren't re-randomised per repeat.  Single-task
+     * radio path; no synchronisation needed.
+     */
+    bool priorityTxOverridesActive = false;
+
+    /**
      * Reset AGC by power-cycling the analog frontend.
      * Subclasses override with chip-specific calibration sequences.
      * Safe to call periodically — skips if currently sending or receiving.

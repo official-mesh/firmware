@@ -21,10 +21,20 @@
 #include "mesh/MeshTypes.h"
 #include "mesh/RadioLibInterface.h"
 #include "modules/AdminModule.h"
+#ifdef ARCH_ESP32
+#include <Preferences.h>
+#endif
 #include "modules/CannedMessageModule.h"
 #include "modules/ExternalNotificationModule.h"
 #include "modules/KeyVerificationModule.h"
 #include "modules/TraceRouteModule.h"
+#include "modules/WireGuardControlModule.h"
+#if HAS_WIREGUARD
+#include "mesh/wifi/WireGuardClient.h"
+#endif
+#if defined(ARCH_ESP32)
+#include "mesh/wifi/MultiWifi.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1039,7 +1049,7 @@ void menuHandler::textMessageBaseMenu()
 
 void menuHandler::systemBaseMenu()
 {
-    enum optionsNumbers { Back, Notifications, ScreenOptions, Bluetooth, WiFiToggle, PowerMenu, Test, enumEnd };
+    enum optionsNumbers { Back, Notifications, ScreenOptions, Bluetooth, WiFiToggle, Privacy, PowerMenu, Test, enumEnd };
     static const char *optionsArray[enumEnd] = {"Back"};
     static int optionsEnumArray[enumEnd] = {Back};
     int options = 1;
@@ -1059,6 +1069,11 @@ void menuHandler::systemBaseMenu()
 #if HAS_WIFI && !defined(ARCH_PORTDUINO)
     optionsArray[options] = "WiFi Toggle";
     optionsEnumArray[options++] = WiFiToggle;
+#endif
+
+#ifdef ARCH_ESP32
+    optionsArray[options] = "Privacy Mode";
+    optionsEnumArray[options++] = Privacy;
 #endif
 
     if (currentResolution == ScreenResolution::UltraLow) {
@@ -1087,6 +1102,23 @@ void menuHandler::systemBaseMenu()
             screen->runNow();
         } else if (selected == ScreenOptions) {
             menuHandler::menuQueue = menuHandler::ScreenOptionsMenu;
+            screen->runNow();
+        } else if (selected == Privacy) {
+#ifdef ARCH_ESP32
+            {
+                Preferences privPrefs;
+                privPrefs.begin("meshtastic", true);
+                bool privOn = privPrefs.getBool("privacyMode", false);
+                privPrefs.end();
+                if (privOn) {
+                    menuHandler::menuQueue = menuHandler::PrivacyRotateMenu;
+                } else {
+                    menuHandler::menuQueue = menuHandler::PrivacyToggleMenu;
+                }
+            }
+#else
+            menuHandler::menuQueue = menuHandler::PrivacyToggleMenu;
+#endif
             screen->runNow();
         } else if (selected == PowerMenu) {
             menuHandler::menuQueue = menuHandler::PowerMenu;
@@ -2153,20 +2185,55 @@ void menuHandler::numberTest()
 
 void menuHandler::wifiBaseMenu()
 {
-    enum optionsNumbers { Back, Wifi_toggle };
+    enum optionsNumbers { Back, Wifi_toggle, Open_fallback, enumEnd };
 
+#if HAS_WIREGUARD && defined(ARCH_ESP32)
+    static const char *optionsArray[] = {"Back", "WiFi Toggle", "Open Fallback"};
+    int optionsCount = 3;
+#else
     static const char *optionsArray[] = {"Back", "WiFi Toggle"};
+    int optionsCount = 2;
+#endif
+
     BannerOverlayOptions bannerOptions;
     bannerOptions.message = "WiFi Menu";
     bannerOptions.optionsArrayPtr = optionsArray;
-    bannerOptions.optionsCount = 2;
+    bannerOptions.optionsCount = optionsCount;
     bannerOptions.bannerCallback = [](int selected) -> void {
         if (selected == Wifi_toggle) {
             menuQueue = WifiToggleMenu;
             screen->runNow();
         }
+#if HAS_WIREGUARD && defined(ARCH_ESP32)
+        else if (selected == Open_fallback) {
+            menuQueue = WifiOpenFallbackMenu;
+            screen->runNow();
+        }
+#endif
     };
     screen->showOverlayBanner(bannerOptions);
+}
+
+void menuHandler::wifiOpenFallbackMenu()
+{
+#if HAS_WIREGUARD && defined(ARCH_ESP32)
+    enum optionsNumbers { Back, Disable, Enable };
+
+    static const char *optionsArray[] = {"Back", "Open Fallback Off", "Open Fallback On"};
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Open WiFi Fallback";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 3;
+    bannerOptions.InitialSelected = multiWifi.openFallbackEnabled() ? 2 : 1;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == Disable) {
+            multiWifi.setOpenFallbackEnabled(false);
+        } else if (selected == Enable) {
+            multiWifi.setOpenFallbackEnabled(true);
+        }
+    };
+    screen->showOverlayBanner(bannerOptions);
+#endif
 }
 
 void menuHandler::wifiToggleMenu()
@@ -2196,6 +2263,30 @@ void menuHandler::wifiToggleMenu()
         }
     };
     screen->showOverlayBanner(bannerOptions);
+}
+
+void menuHandler::wireGuardMenu()
+{
+#if HAS_WIREGUARD
+    const bool enabled = wireGuardGetEnabled();
+    enum optionsNumbers { Back, Toggle };
+    static const char *enableOptions[] = {"Back", "Enable Tunnel"};
+    static const char *disableOptions[] = {"Back", "Disable Tunnel"};
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "WireGuard";
+    bannerOptions.optionsArrayPtr = enabled ? disableOptions : enableOptions;
+    bannerOptions.optionsCount = 2;
+    bannerOptions.bannerCallback = [enabled](int selected) -> void {
+        if (selected != Toggle)
+            return;
+        if (!wireGuardControlModule)
+            return;
+        if (!wireGuardControlModule->setEnabledFromUI(!enabled)) {
+            screen->showSimpleBanner("WireGuard\nNo config set", 3000);
+        }
+    };
+    screen->showOverlayBanner(bannerOptions);
+#endif
 }
 
 void menuHandler::screenOptionsMenu()
@@ -2298,6 +2389,7 @@ void menuHandler::powerMenu()
         } else if (selected == Shutdown) {
             menuHandler::menuQueue = menuHandler::ShutdownMenu;
             screen->runNow();
+
         } else if (selected == MUI) {
             menuHandler::menuQueue = menuHandler::MuiPicker;
             screen->runNow();
@@ -2307,6 +2399,73 @@ void menuHandler::powerMenu()
         }
     };
     screen->showOverlayBanner(bannerOptions);
+}
+
+void menuHandler::privacyToggleMenu()
+{
+#ifdef ARCH_ESP32
+    Preferences prefs;
+    prefs.begin("meshtastic", false);
+    bool currentMode = prefs.getBool("privacyMode", false);
+    prefs.putBool("privacyMode", !currentMode);
+    
+    if (!currentMode) {
+        // Turning privacy mode ON - back up original keypair and clear privacy identity
+        prefs.putBytes("origPubKey", config.security.public_key.bytes, config.security.public_key.size);
+        prefs.putBytes("origPrivKey", config.security.private_key.bytes, config.security.private_key.size);
+        prefs.remove("privacyNodeNum");
+        prefs.remove("privacyNamesGen");
+        prefs.remove("privacyHwModel");
+        screen->showSimpleBanner("Privacy Mode Enabled\nRebooting...", 2000);
+    } else {
+        // Turning privacy mode OFF - restore original keypair
+        uint8_t buf[32];
+        if (prefs.getBytes("origPrivKey", buf, 32) == 32) {
+            memcpy(config.security.private_key.bytes, buf, 32);
+            config.security.private_key.size = 32;
+        }
+        if (prefs.getBytes("origPubKey", buf, 32) == 32) {
+            memcpy(config.security.public_key.bytes, buf, 32);
+            config.security.public_key.size = 32;
+        }
+        prefs.remove("origPubKey");
+        prefs.remove("origPrivKey");
+        prefs.remove("privacyNodeNum");
+        prefs.remove("privacyNamesGen");
+        prefs.remove("privacyHwModel");
+        nodeDB->saveToDisk(SEGMENT_CONFIG);
+        screen->showSimpleBanner("Privacy Mode Disabled\nRebooting...", 2000);
+    }
+    prefs.end();
+    rebootAtMsec = millis() + 2000;
+#endif
+}
+
+void menuHandler::privacyRotateMenu()
+{
+#ifdef ARCH_ESP32
+    static const char *optionsArray[] = {"Back", "Rotate Identity", "Disable Privacy"};
+
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Privacy Mode";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = 3;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected == 1) {
+            if (nodeDB->rotatePrivacyIdentity()) {
+                static char msg[32];
+                snprintf(msg, sizeof(msg), "ID Rotated\n!%08x", nodeDB->getNodeNum());
+                screen->showSimpleBanner(msg, 3000);
+            } else {
+                screen->showSimpleBanner("Rotation Failed", 2000);
+            }
+        } else if (selected == 2) {
+            menuHandler::menuQueue = menuHandler::PrivacyToggleMenu;
+            screen->runNow();
+        }
+    };
+    screen->showOverlayBanner(bannerOptions);
+#endif
 }
 
 void menuHandler::keyVerificationInitMenu()
@@ -2694,6 +2853,9 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
     case WifiToggleMenu:
         wifiToggleMenu();
         break;
+    case WifiOpenFallbackMenu:
+        wifiOpenFallbackMenu();
+        break;
     case KeyVerificationInit:
         keyVerificationInitMenu();
         break;
@@ -2708,6 +2870,12 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
         break;
     case PowerMenu:
         powerMenu();
+        break;
+    case PrivacyToggleMenu:
+        privacyToggleMenu();
+        break;
+    case PrivacyRotateMenu:
+        privacyRotateMenu();
         break;
     case FrameToggles:
         frameTogglesMenu();
@@ -2735,6 +2903,9 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
         break;
     case ThemeMenu:
         themeMenu();
+        break;
+    case WireGuardMenu:
+        wireGuardMenu();
         break;
     }
     menuQueue = MenuNone;

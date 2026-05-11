@@ -3,6 +3,11 @@
 #include "configuration.h"
 #include <Arduino.h>
 
+#if HAS_WIFI && HAS_WIREGUARD
+#include "mesh/wifi/WiFiAPClient.h"
+#include "mesh/wifi/WireGuardClient.h"
+#endif
+
 static constexpr uint32_t TCP_IDLE_TIMEOUT_MS = 15 * 60 * 1000UL;
 
 template <typename T>
@@ -72,6 +77,21 @@ template <class T, class U> int32_t APIServerPort<T, U>::runOnce()
     auto client = U::available();
 #endif
     if (client) {
+#if HAS_WIFI && HAS_WIREGUARD
+        // Untrusted-network lockdown: when associated to a scan-discovered open
+        // AP, the only legitimate path to the API is via the WireGuard tunnel.
+        // Drop accepted clients whose source address is outside the tunnel
+        // subnet. The TCP 3-way handshake completed but no protobuf bytes have
+        // been exchanged yet, so this is a safe early-rejection point.
+        if (!wifiCurrentNetworkTrusted()) {
+            IPAddress remote = client.remoteIP();
+            if (!wireGuardRemoteIsOnTunnel(remote)) {
+                LOG_INFO("API: rejecting %s on untrusted LAN", remote.toString().c_str());
+                client.stop();
+                return 100;
+            }
+        }
+#endif
         // Close any previous connection (see FIXME in header file)
         if (openAPI) {
 #if RAK_4631

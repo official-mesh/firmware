@@ -41,6 +41,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "draw/UIRenderer.h"
 #include "graphics/TFTColorRegions.h"
 #include "modules/CannedMessageModule.h"
+#include "modules/WireGuardControlModule.h"
 
 #if !MESHTASTIC_EXCLUDE_GPS
 #include "GPS.h"
@@ -2003,6 +2004,14 @@ int Screen::handleInputEvent(const InputEvent *event)
                 } else if (this->ui->getUiState()->currentFrame == framesetInfo.positions.wifi) {
                     menuHandler::wifiBaseMenu();
                 }
+#if HAS_WIREGUARD
+                else {
+                    const uint8_t curr = this->ui->getUiState()->currentFrame;
+                    if (curr < moduleFrames.size() && moduleFrames[curr] == wireGuardControlModule) {
+                        menuHandler::wireGuardMenu();
+                    }
+                }
+#endif
             } else if (event->inputEvent == INPUT_BROKER_BACK) {
                 showFrame(FrameDirection::PREVIOUS);
             } else if (event->inputEvent == INPUT_BROKER_CANCEL) {

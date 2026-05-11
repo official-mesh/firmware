@@ -33,6 +33,8 @@ class menuHandler
         BrightnessPicker,
         RebootMenu,
         ShutdownMenu,
+        PrivacyToggleMenu,
+        PrivacyRotateMenu,
         NodePickerMenu,
         ManageNodeMenu,
         RemoveFavorite,
@@ -55,7 +57,9 @@ class menuHandler
         FrameToggles,
         DisplayUnits,
         MessageBubblesMenu,
-        ThemeMenu
+        ThemeMenu,
+        WireGuardMenu,
+        WifiOpenFallbackMenu
     };
     static screenMenus menuQueue;
     static uint32_t pickedNodeNum; // node selected by NodePicker for ManageNodeMenu
@@ -103,8 +107,12 @@ class menuHandler
     static void numberTest();
     static void wifiBaseMenu();
     static void wifiToggleMenu();
+    static void wifiOpenFallbackMenu();
+    static void wireGuardMenu();
     static void screenOptionsMenu();
     static void powerMenu();
+    static void privacyToggleMenu();
+    static void privacyRotateMenu();
     static void nodeNameLengthMenu();
     static void frameTogglesMenu();
     static void displayUnitsMenu();

@@ -124,6 +124,14 @@ void NodeInfoModule::triggerImmediateNodeInfoCheck()
     setIntervalFromNow(0);
 }
 
+void NodeInfoModule::scheduleNodeInfoBroadcastRandom()
+{
+    uint32_t intervalMs = Default::getConfiguredOrDefaultMs(config.device.node_info_broadcast_secs, default_node_info_broadcast_secs);
+    uint32_t delayMs = random(0, intervalMs);
+    LOG_DEBUG("NodeInfo: scheduling next broadcast in %u ms (random within %u ms window)", delayMs, intervalMs);
+    setIntervalFromNow(delayMs);
+}
+
 meshtastic_MeshPacket *NodeInfoModule::allocReply()
 {
     // Only apply suppression when actually replying to someone else's request, not for periodic broadcasts.

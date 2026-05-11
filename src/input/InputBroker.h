@@ -73,8 +73,11 @@ class InputBroker : public Observable<const InputEvent *>
     bool menuMode = true;
     void registerSource(Observable<const InputEvent *> *source);
     void injectInputEvent(const InputEvent *event) { handleInputEvent(event); }
-#if defined(HAS_FREE_RTOS) && !defined(ARCH_RP2040)
+    // Always declared so button ISR lambdas don't need a per-platform branch.
+    // FreeRTOS builds queue onto pollSoonWorker (priority 10); non-FreeRTOS
+    // builds fall back to ticking inline.
     void requestPollSoon(InputPollable *pollable);
+#if defined(HAS_FREE_RTOS) && !defined(ARCH_RP2040)
     void queueInputEvent(const InputEvent *event);
     void processInputEventQueue();
 #endif

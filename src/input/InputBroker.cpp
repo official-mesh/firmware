@@ -70,16 +70,33 @@ void InputBroker::registerSource(Observable<const InputEvent *> *source)
     this->inputEventObserver.observe(source);
 }
 
-#if defined(HAS_FREE_RTOS) && !defined(ARCH_RP2040)
 void InputBroker::requestPollSoon(InputPollable *pollable)
 {
+#if defined(HAS_FREE_RTOS) && !defined(ARCH_RP2040)
     if (xPortInIsrContext() == pdTRUE) {
-        xQueueSendFromISR(pollSoonQueue, &pollable, NULL);
+        BaseType_t higherWoken = pdFALSE;
+        xQueueSendFromISR(pollSoonQueue, &pollable, &higherWoken);
+        // Yield immediately so the priority-10 worker ticks the OneButton state
+        // machine while millis() is still close to the GPIO transition time.
+        if (higherWoken) {
+#ifdef ARCH_ESP32
+            portYIELD_FROM_ISR();
+#else
+            portYIELD_FROM_ISR(higherWoken);
+#endif
+        }
     } else {
         xQueueSend(pollSoonQueue, &pollable, 0);
     }
+#else
+    // Non-FreeRTOS fallback (RP2040): tick inline. Not ISR-safe in general,
+    // but the RP2040 button path already ticked from ISR before this change.
+    if (pollable)
+        pollable->pollOnce();
+#endif
 }
 
+#if defined(HAS_FREE_RTOS) && !defined(ARCH_RP2040)
 void InputBroker::queueInputEvent(const InputEvent *event)
 {
     if (xPortInIsrContext() == pdTRUE) {
@@ -190,13 +207,7 @@ void InputBroker::Init()
             config.activeLow = true;
             config.activePullup = true;
             config.pullupSense = INPUT_PULLUP;
-            config.intRoutine = []() {
-                UserButtonThread->userButton.tick();
-                UserButtonThread->setIntervalFromNow(0);
-                runASAP = true;
-                BaseType_t higherWake = 0;
-                concurrency::mainDelay.interruptFromISR(&higherWake);
-            };
+            config.intRoutine = []() { inputBroker->requestPollSoon(UserButtonThread); };
             config.singlePress = INPUT_BROKER_USER_PRESS;
             config.longPress = INPUT_BROKER_SELECT;
             UserButtonThread->initButton(config);
@@ -211,13 +222,7 @@ void InputBroker::Init()
     touchConfig.activeLow = true;
     touchConfig.activePullup = true;
     touchConfig.pullupSense = pullup_sense;
-    touchConfig.intRoutine = []() {
-        TouchButtonThread->userButton.tick();
-        TouchButtonThread->setIntervalFromNow(0);
-        runASAP = true;
-        BaseType_t higherWake = 0;
-        concurrency::mainDelay.interruptFromISR(&higherWake);
-    };
+    touchConfig.intRoutine = []() { inputBroker->requestPollSoon(TouchButtonThread); };
     touchConfig.singlePress = INPUT_BROKER_NONE;
     touchConfig.longPress = INPUT_BROKER_BACK;
 #if defined(PIN_EINK_EN)
@@ -249,13 +254,7 @@ void InputBroker::Init()
     cancelConfig.activeLow = CANCEL_BUTTON_ACTIVE_LOW;
     cancelConfig.activePullup = CANCEL_BUTTON_ACTIVE_PULLUP;
     cancelConfig.pullupSense = pullup_sense;
-    cancelConfig.intRoutine = []() {
-        CancelButtonThread->userButton.tick();
-        CancelButtonThread->setIntervalFromNow(0);
-        runASAP = true;
-        BaseType_t higherWake = 0;
-        concurrency::mainDelay.interruptFromISR(&higherWake);
-    };
+    cancelConfig.intRoutine = []() { inputBroker->requestPollSoon(CancelButtonThread); };
     cancelConfig.singlePress = INPUT_BROKER_CANCEL;
     cancelConfig.longPress = INPUT_BROKER_SHUTDOWN;
     cancelConfig.longPressTime = 4000;
@@ -270,13 +269,7 @@ void InputBroker::Init()
     backConfig.activeLow = ALT_BUTTON_ACTIVE_LOW;
     backConfig.activePullup = ALT_BUTTON_ACTIVE_PULLUP;
     backConfig.pullupSense = pullup_sense;
-    backConfig.intRoutine = []() {
-        BackButtonThread->userButton.tick();
-        BackButtonThread->setIntervalFromNow(0);
-        runASAP = true;
-        BaseType_t higherWake = 0;
-        concurrency::mainDelay.interruptFromISR(&higherWake);
-    };
+    backConfig.intRoutine = []() { inputBroker->requestPollSoon(BackButtonThread); };
     backConfig.singlePress = INPUT_BROKER_ALT_PRESS;
     backConfig.longPress = INPUT_BROKER_ALT_LONG;
     backConfig.longPressTime = 500;
@@ -306,13 +299,7 @@ void InputBroker::Init()
         userConfig.activeLow = BUTTON_ACTIVE_LOW;
         userConfig.activePullup = BUTTON_ACTIVE_PULLUP;
         userConfig.pullupSense = pullup_sense;
-        userConfig.intRoutine = []() {
-            UserButtonThread->userButton.tick();
-            UserButtonThread->setIntervalFromNow(0);
-            runASAP = true;
-            BaseType_t higherWake = 0;
-            concurrency::mainDelay.interruptFromISR(&higherWake);
-        };
+        userConfig.intRoutine = []() { inputBroker->requestPollSoon(UserButtonThread); };
         userConfig.singlePress = INPUT_BROKER_USER_PRESS;
         userConfig.longPress = INPUT_BROKER_SELECT;
         userConfig.longPressTime = 500;
@@ -326,13 +313,7 @@ void InputBroker::Init()
         userConfigNoScreen.activeLow = BUTTON_ACTIVE_LOW;
         userConfigNoScreen.activePullup = BUTTON_ACTIVE_PULLUP;
         userConfigNoScreen.pullupSense = pullup_sense;
-        userConfigNoScreen.intRoutine = []() {
-            UserButtonThread->userButton.tick();
-            UserButtonThread->setIntervalFromNow(0);
-            runASAP = true;
-            BaseType_t higherWake = 0;
-            concurrency::mainDelay.interruptFromISR(&higherWake);
-        };
+        userConfigNoScreen.intRoutine = []() { inputBroker->requestPollSoon(UserButtonThread); };
         userConfigNoScreen.singlePress = INPUT_BROKER_USER_PRESS;
         userConfigNoScreen.longPress = INPUT_BROKER_NONE;
         userConfigNoScreen.longPressTime = 500;

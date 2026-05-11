@@ -32,6 +32,17 @@ template <class T> class SX126xInterface : public RadioLibInterface
 
     void setTCXOVoltage(float voltage) { tcxoVoltage = voltage; }
 
+    bool fskBegin(const FskParams &p) override;
+    int16_t fskTransmit(const uint8_t *data, size_t len) override;
+    int16_t fskReceive(uint8_t *buf, size_t cap, size_t *outLen, uint32_t timeoutMs, int16_t *outRssi) override;
+    bool fskEnd() override;
+    bool scanBegin(uint32_t cf_hz, uint8_t sf, uint16_t bw_khz) override;
+    bool scanEnd() override;
+
+    uint8_t getRadioFamily() const override { return 1; /* SX126x */ }
+    bool getDeviceErrors(uint16_t *out) override;
+    bool clearDeviceErrors() override;
+
   protected:
     float currentLimit = 140; // Higher OCP limit for SX126x PA
     float tcxoVoltage = 0.0;

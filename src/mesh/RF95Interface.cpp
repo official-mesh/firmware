@@ -4,6 +4,7 @@
 #include "RadioLibRF95.h"
 #include "configuration.h"
 #include "error.h"
+#include <math.h>  // isfinite, lroundf — used in addReceiveMetadata to validate the radio's CFO read
 
 #if ARCH_PORTDUINO
 #include "PortduinoGlue.h"
@@ -262,7 +263,13 @@ void RF95Interface::addReceiveMetadata(meshtastic_MeshPacket *mp)
 {
     mp->rx_snr = lora->getSNR();
     mp->rx_rssi = lround(lora->getRSSI());
-    LOG_DEBUG("Corrected frequency offset: %f", lora->getFrequencyError());
+    // RadioLib's RF95 wrapper reads RegFei[Msb/Mid/Lsb] (§3.5.4) and
+    // applies the F_XOSC / bandwidth scaling internally.
+    const float cfoFloat = lora->getFrequencyError();
+    const bool  cfoValid = isfinite(cfoFloat);
+    const int32_t cfoHz  = cfoValid ? (int32_t)lroundf(cfoFloat) : 0;
+    recordRxRfMeta(mp->from, mp->id, cfoHz, cfoValid);
+    LOG_DEBUG("Corrected frequency offset: %f", cfoFloat);
 }
 
 void RF95Interface::setStandby()

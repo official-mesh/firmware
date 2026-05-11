@@ -425,6 +425,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef HAS_RADIO
 #define HAS_RADIO 0
 #endif
+#ifndef HAS_RTC
+#define HAS_RTC 0
+#endif
 #ifndef HAS_CPU_SHUTDOWN
 #define HAS_CPU_SHUTDOWN 0
 #endif
@@ -559,6 +562,34 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifdef MESHTASTIC_EXCLUDE_SCREEN
 #undef HAS_SCREEN
 #define HAS_SCREEN 0
+#endif
+
+// Privacy-fork build flags — opt-in features that operators can compile out
+// on flash-tight builds.  Default ON for everything that doesn't change
+// regulatory behaviour; default OFF for runtime radio reconfiguration that
+// has not yet been bench-validated on every supported board.
+#ifndef HAS_RAW_RECV_SCAN
+#define HAS_RAW_RECV_SCAN 1
+#endif
+#ifndef HAS_RADIO_DIAG_WINDOWED
+#define HAS_RADIO_DIAG_WINDOWED 1
+#endif
+#ifndef HAS_REPLAY_COUNTER
+// Reserved for a future firmware-side XEdDSA-aware replay counter.
+// Today the counter lives entirely in meshbot (see pure/replay_counter.py).
+#define HAS_REPLAY_COUNTER 0
+#endif
+#ifndef HAS_RFFI_COUNTERMEASURES
+// Default ON.  Three runtime gates guard the actual dither application:
+//   1. _regulatoryAck must be set via opcode 0x05 (magic-byte ack)
+//   2. _enabled must be set via opcode 0x01 (ENABLE)
+//   3. dither_mask defaults to 0 even when enabled
+// On top of that, the per-packet TX-power dither clamps DOWNWARD against
+// the operator-configured power (which is itself bounded by limitPower()
+// at boot per regional max), so dither cannot push above the regulatory
+// limit.  Compile-time gating on top of three runtime gates added more
+// friction for operators than safety — flipped to default ON 2026-04.
+#define HAS_RFFI_COUNTERMEASURES 1
 #endif
 
 #include "DebugConfiguration.h"

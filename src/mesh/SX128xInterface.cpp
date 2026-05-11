@@ -4,6 +4,7 @@
 #include "configuration.h"
 #include "error.h"
 #include "mesh/NodeDB.h"
+#include <math.h>  // isfinite, lroundf — used in addReceiveMetadata to validate the radio's CFO read
 
 #if ARCH_PORTDUINO
 #include "PortduinoGlue.h"
@@ -205,7 +206,11 @@ template <typename T> void SX128xInterface<T>::addReceiveMetadata(meshtastic_Mes
     // LOG_DEBUG("PacketStatus %x", lora.getPacketStatus());
     mp->rx_snr = lora.getSNR();
     mp->rx_rssi = lround(lora.getRSSI());
-    LOG_DEBUG("Corrected frequency offset: %f", lora.getFrequencyError());
+    const float cfoFloat = lora.getFrequencyError();
+    const bool  cfoValid = isfinite(cfoFloat);
+    const int32_t cfoHz  = cfoValid ? (int32_t)lroundf(cfoFloat) : 0;
+    recordRxRfMeta(mp->from, mp->id, cfoHz, cfoValid);
+    LOG_DEBUG("Corrected frequency offset: %f", cfoFloat);
 }
 
 /** We override to turn on transmitter power as needed.

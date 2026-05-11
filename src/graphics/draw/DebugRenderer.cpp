@@ -15,6 +15,20 @@
 #include "graphics/TFTPalette.h"
 #include "graphics/TimeFormatters.h"
 #include "graphics/images.h"
+#ifdef ARCH_ESP32
+#include <Preferences.h>
+static int8_t s_privacyModeCached = -1; // -1=unchecked, 0=off, 1=on
+static bool getPrivacyMode()
+{
+    if (s_privacyModeCached < 0) {
+        Preferences prefs;
+        prefs.begin("meshtastic", true);
+        s_privacyModeCached = prefs.getBool("privacyMode", false) ? 1 : 0;
+        prefs.end();
+    }
+    return s_privacyModeCached == 1;
+}
+#endif
 #include "main.h"
 #include "mesh/Channels.h"
 #include "mesh/generated/meshtastic/deviceonly.pb.h"
@@ -223,7 +237,12 @@ void drawFrameWiFi(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, i
 #endif
 
     char ssidStr[64];
-    snprintf(ssidStr, sizeof(ssidStr), "SSID: %s", wifiName);
+    // When connected, show the actually-connected SSID (which may be a fallback
+    // slot, not the primary config.network.wifi_ssid).
+    if (WiFi.status() == WL_CONNECTED)
+        snprintf(ssidStr, sizeof(ssidStr), "SSID: %s", WiFi.SSID().c_str());
+    else
+        snprintf(ssidStr, sizeof(ssidStr), "SSID: %s", wifiName);
     display->drawString(x, getTextPositions(display)[line++], ssidStr);
 
     display->drawString(x, getTextPositions(display)[line++], "URL: http://meshtastic.local");
@@ -332,6 +351,14 @@ void drawFrameSettings(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t 
     char chUtil[13];
     snprintf(chUtil, sizeof(chUtil), "ChUtil %2.0f%%", airTime->channelUtilizationPercent());
     display->drawString(x + SCREEN_WIDTH - display->getStringWidth(chUtil), y + FONT_HEIGHT_SMALL * 1, chUtil);
+
+    // Display privacy mode status on line 3, right side
+#ifdef ARCH_ESP32
+    {
+        const char *privacyStr = getPrivacyMode() ? "priv" : "nopriv";
+        display->drawString(x + SCREEN_WIDTH - display->getStringWidth(privacyStr), y + FONT_HEIGHT_SMALL * 2, privacyStr);
+    }
+#endif
 
 #if HAS_GPS
     if (config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED) {
@@ -739,6 +766,14 @@ void drawSystemScreen(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x
                                 api_state);
         }
     }
+
+    // === Privacy Mode Indicator (bottom left) ===
+#ifdef ARCH_ESP32
+    {
+        const char *privacyStr = getPrivacyMode() ? "priv" : "nopriv";
+        display->drawString(x, y + SCREEN_HEIGHT - FONT_HEIGHT_SMALL, privacyStr);
+    }
+#endif
 
     graphics::drawCommonFooter(display, x, y);
 }

@@ -67,7 +67,7 @@ const RegionInfo regions[] = {
         https://link.springer.com/content/pdf/bbm%3A978-1-4842-4357-2%2F1.pdf
         https://www.thethingsnetwork.org/docs/lorawan/regional-parameters/
     */
-    RDEF(US, 902.0f, 928.0f, 100, 30, false, false, PROFILE_STD),
+    RDEF(US, 902.0f, 928.0f, 100, 36, false, false, PROFILE_STD),
 
     /*
         EN300220 ETSI V3.2.1 [Table B.1, Item H, p. 21]
@@ -1156,6 +1156,63 @@ void RadioInterface::deliverToReceiver(meshtastic_MeshPacket *p)
         p->transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
         router->enqueueReceivedMessage(p);
     }
+}
+
+void RadioInterface::recordRxRfMeta(uint32_t from, uint32_t id, int32_t cfoHz, bool cfoValid,
+                                    int8_t noiseFloorDbm, bool noiseFloorValid)
+{
+    RxRfMetaSlot &slot = rxRfMetaRing[rxRfMetaNext];
+    // Mark the slot in-flight so a concurrent reader skips it.
+    slot.seq.store(0, std::memory_order_release);
+    slot.data.from            = from;
+    slot.data.id              = id;
+    slot.data.cfoHz           = cfoHz;
+    slot.data.cfoValid        = cfoValid;
+    slot.data.noiseFloorDbm   = noiseFloorDbm;
+    slot.data.noiseFloorValid = noiseFloorValid;
+    // Publish: the new seq must be strictly greater than any prior seq so
+    // the reader's most-recent-wins comparison works. fetch_add returns
+    // the prior value; +1 gives us the new monotonic stamp (skips 0).
+    uint32_t newSeq = rxRfMetaSeqCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (newSeq == 0) newSeq = rxRfMetaSeqCounter.fetch_add(1, std::memory_order_relaxed) + 1; // wrap guard
+    slot.seq.store(newSeq, std::memory_order_release);
+    rxRfMetaNext = (rxRfMetaNext + 1) % RX_RF_META_RING;
+}
+
+bool RadioInterface::lookupRxRfMeta(uint32_t from, uint32_t id, RxRfMeta *out) const
+{
+    // Seqlock-style read: snapshot seq, copy data, re-check seq. A torn
+    // read (writer rotated mid-copy) shows up as seq mismatch and we skip
+    // the slot. (from, id) collisions across hops are resolved by picking
+    // the highest seq — that's the most-recent reception of the same
+    // originator packet, which is the snapshot that matches the mp the
+    // RawRecvModule is currently packing.
+    bool     found = false;
+    uint32_t bestSeq = 0;
+    for (size_t i = 0; i < RX_RF_META_RING; i++) {
+        const RxRfMetaSlot &slot = rxRfMetaRing[i];
+        uint32_t s1 = slot.seq.load(std::memory_order_acquire);
+        if (s1 == 0) continue; // empty / in-flight
+        RxRfMeta candidate = slot.data;
+        uint32_t s2 = slot.seq.load(std::memory_order_acquire);
+        if (s1 != s2) continue; // torn write — discard this read
+        if (candidate.from == from && candidate.id == id && s1 > bestSeq) {
+            bestSeq = s1;
+            if (out) *out = candidate;
+            found = true;
+        }
+    }
+    return found;
+}
+
+void RadioInterface::getModemConfig(uint8_t *outSf, uint32_t *outBwHz, uint8_t *outCr,
+                                    uint32_t *outFreqHz, uint16_t *outPreambleLen) const
+{
+    if (outSf)          *outSf = sf;
+    if (outBwHz)        *outBwHz = (uint32_t)(bw * 1000.0f + 0.5f);
+    if (outCr)          *outCr = cr;
+    if (outFreqHz)      *outFreqHz = (uint32_t)(savedFreq * 1e6f + 0.5f);
+    if (outPreambleLen) *outPreambleLen = preambleLength;
 }
 
 /***

@@ -18,6 +18,7 @@
 #include "mesh/wifi/WiFiAPClient.h"
 #include <WiFi.h>
 #include <esp_wifi.h>
+#include "mesh/wifi/MultiWifi.h"
 #endif
 
 using namespace NicheGraphics;
@@ -582,6 +583,12 @@ void InkHUD::MenuApplet::execute(MenuItem item)
         InkHUD::InkHUD::getInstance()->notifyApplyingChanges();
         rebootAtMsec = millis() + DEFAULT_REBOOT_SECONDS * 1000;
         break;
+
+#if HAS_WIREGUARD
+    case TOGGLE_WIFI_OPEN_FALLBACK:
+        multiWifi.setOpenFallbackEnabled(!multiWifi.openFallbackEnabled());
+        break;
+#endif
 #endif
     // ADC Calibration
     case CALIBRATE_ADC: {
@@ -1195,10 +1202,12 @@ void InkHUD::MenuApplet::showPage(MenuPage page)
                 items.push_back(MenuItem(nodeConfigLabels.back().c_str(), MenuAction::NO_ACTION, MenuPage::NODE_CONFIG_NETWORK));
             }
 
-            // SSID
-            if (config.network.wifi_ssid && strlen(config.network.wifi_ssid) > 0) {
+            // SSID — prefer the actually-connected network (may be a fallback slot)
+            String connectedSsid = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : String();
+            const char *ssidToShow = connectedSsid.length() > 0 ? connectedSsid.c_str() : config.network.wifi_ssid;
+            if (ssidToShow && strlen(ssidToShow) > 0) {
                 std::string ssidLabel = "SSID: ";
-                ssidLabel += config.network.wifi_ssid;
+                ssidLabel += ssidToShow;
                 nodeConfigLabels.emplace_back(ssidLabel);
                 items.push_back(MenuItem(nodeConfigLabels.back().c_str(), MenuAction::NO_ACTION, MenuPage::NODE_CONFIG_NETWORK));
             }
@@ -1211,6 +1220,12 @@ void InkHUD::MenuApplet::showPage(MenuPage page)
                 nodeConfigLabels.emplace_back(hostLabel);
                 items.push_back(MenuItem(nodeConfigLabels.back().c_str(), MenuAction::NO_ACTION, MenuPage::NODE_CONFIG_NETWORK));
             }
+
+#if HAS_WIREGUARD
+            const char *ofbLabel =
+                multiWifi.openFallbackEnabled() ? "Open Fallback: On" : "Open Fallback: Off";
+            items.push_back(MenuItem(ofbLabel, MenuAction::TOGGLE_WIFI_OPEN_FALLBACK, MenuPage::NODE_CONFIG_NETWORK));
+#endif
         }
 #endif
 

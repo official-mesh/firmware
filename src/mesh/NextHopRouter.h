@@ -3,6 +3,7 @@
 #include "FloodingRouter.h"
 #include <optional>
 #include <unordered_map>
+#include <vector>
 
 /**
  * An identifier for a globally unique message - a pair of the sending nodenum and the packet id assigned
@@ -67,6 +68,7 @@ class NextHopRouter : public FloodingRouter
      *
      */
     NextHopRouter();
+    virtual ~NextHopRouter();
 
     /**
      * Send a packet
@@ -84,7 +86,8 @@ class NextHopRouter : public FloodingRouter
 
         // Also after calling runOnce there might be new packets to retransmit
         auto d = doRetransmissions();
-        return min(d, r);
+        int32_t j = processJitterQueue();
+        return min(min(d, r), j);
     }
 
     // The number of retransmissions intermediate nodes will do (actually 1 less than this)
@@ -134,6 +137,13 @@ class NextHopRouter : public FloodingRouter
     bool stopRetransmission(GlobalPacketId p);
 
     /**
+     * Cancel and free any jitter-queued packets matching from+id.
+     * Called alongside stopRetransmission() when an ACK is received so that
+     * already-ACKed packets are not spuriously rebroadcast after the jitter delay.
+     */
+    void cancelJittered(NodeNum from, PacketId id);
+
+    /**
      * Do any retransmissions that are scheduled (FIXME - for the time being called from loop)
      *
      * @return the number of msecs until our next retransmission or MAXINT if none scheduled
@@ -152,4 +162,18 @@ class NextHopRouter : public FloodingRouter
     /** Check if we should be rebroadcasting this packet if so, do so.
      *  @return true if we did rebroadcast */
     bool perhapsRebroadcast(const meshtastic_MeshPacket *p) override;
+
+    /** Packet held for jittered rebroadcast. */
+    struct JitteredPacket {
+        meshtastic_MeshPacket *packet;
+        uint32_t sendAfterMsec;
+    };
+
+    std::vector<JitteredPacket> _jitterQueue;
+
+    /**
+     * Send any jitter-queued packets whose send time has arrived.
+     * @return ms until the next queued packet is due, or INT32_MAX if queue is empty.
+     */
+    int32_t processJitterQueue();
 };

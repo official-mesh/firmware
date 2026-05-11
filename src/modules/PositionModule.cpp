@@ -292,6 +292,15 @@ meshtastic_MeshPacket *PositionModule::allocPositionPacket()
 
 meshtastic_MeshPacket *PositionModule::allocReply()
 {
+    // Responding to position requests leaks our location to any node that asks.
+    // Periodic broadcasts of fixed position are still permitted (controlled by runOnce),
+    // but on-demand replies are suppressed entirely while privacy mode is active.
+    if (nodeDB->isPrivacyModeEnabled()) {
+        LOG_DEBUG("Position: reply suppressed — privacy mode active");
+        ignoreRequest = true;
+        return nullptr;
+    }
+
     if (config.device.role != meshtastic_Config_DeviceConfig_Role_LOST_AND_FOUND && lastSentReply &&
         Throttle::isWithinTimespanMs(lastSentReply, 3 * 60 * 1000)) {
         LOG_DEBUG("Skip Position reply since we sent a reply <3min ago");

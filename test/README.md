@@ -4,31 +4,21 @@ This directory contains C++ unit tests that run on the host machine via Platform
 
 ## Running Tests
 
+Pick the env that matches your host: `native` on Linux, `native-macos` on macOS. Both are first-class — CI runs the Linux env, but the macOS env is fully supported by the firmware repo.
+
 ```bash
-# All test suites
-pio test -e native
+# Linux
+pio test -e native                              # all suites
+pio test -e native -f test_your_module          # single suite
+pio test -e native -f test_your_module -vvv     # verbose
 
-# Single suite
-pio test -e native -f test_your_module
-
-# Verbose (shows build errors in detail)
-pio test -e native -f test_your_module -vvv
+# macOS (Apple Silicon and Intel)
+pio test -e native-macos -f test_your_module
 ```
 
 ### Helper Scripts (Useful Shortcuts)
 
-These wrappers are handy when local host dependencies are missing or when you want repeatable commands.
-
 ```bash
-# Run native tests in Docker (recommended on macOS / non-Linux hosts)
-./bin/test-native-docker.sh
-
-# Pass normal PlatformIO test args through to Dockerized test run
-./bin/test-native-docker.sh -f test_your_module
-
-# Force Docker image rebuild (after dependency changes)
-./bin/test-native-docker.sh --rebuild
-
 # Run simulator integration check (build native first)
 pio run -e native && ./bin/test-simulator.sh
 
@@ -42,14 +32,7 @@ pio run -e native && ./bin/test-simulator.sh
 ./bin/build-native.sh native
 ```
 
-Notes:
-
-- The repository script name is `./bin/test-simulator.sh` (there is no `test-native-simulator.sh`).
-- `./bin/test-native-docker.sh` is the closest match to CI behavior for native tests and avoids host package setup.
-
-### System Dependencies (Ubuntu/Debian)
-
-The native build requires several system libraries. Install them all at once:
+### System Dependencies — Linux (Ubuntu/Debian)
 
 ```bash
 sudo apt-get install -y \
@@ -58,6 +41,14 @@ sudo apt-get install -y \
 ```
 
 See `.github/actions/setup-native/action.yml` for the canonical list.
+
+### System Dependencies — macOS (Homebrew)
+
+```bash
+brew install platformio yaml-cpp libuv openssl@3 libusb argp-standalone pkg-config
+```
+
+The `[env:native-macos]` config (in `variants/native/portduino/platformio.ini`) wires the Homebrew include and lib paths and pins the macOS-side fork patches; no further setup is required.
 
 ## Creating a New Test Suite
 

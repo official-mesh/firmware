@@ -1,18 +1,20 @@
+#include "MeshTypes.h"
+#include "TestUtil.h"
+#include "meshUtils.h"
+#include "meshtastic/atak.pb.h"
+#include "modules/AtakPluginModule.h"
+#include <memory>
 #include <string.h>
 #include <unity.h>
 
-#include "TestUtil.h"
-#include "meshUtils.h"
+void setUp(void) {}
+void tearDown(void) {}
 
-void setUp(void)
-{
-    // set stuff up here
-}
-
-void tearDown(void)
-{
-    // clean stuff up here
-}
+// ───────────────────────── pb_string_length tests ─────────────────────────
+//
+// These exercise the embedded-NUL handling in pb_string_length() that was
+// added when ATAK callsigns containing 0x00 bytes (e.g. ANDROID UIDs) were
+// truncating mid-string.
 
 /**
  * Test normal string without embedded nulls
@@ -191,12 +193,117 @@ void test_data_at_buffer_end(void)
     TEST_ASSERT_EQUAL_size_t(10, result); // Should find the 'X' at position 9
 }
 
+// ───────────────── cloneTAKPacketData bounds-check tests ─────────────────
+//
+// Regression coverage for d374190a1 ("AtakPluginModule: bounds-check detail
+// clone, fix pb_encode buffer size"). Pre-fix, an unauthenticated mesh peer
+// could send a TAKPacket with a `detail` oneof whose declared size exceeded
+// the 220-byte destination buffer; the unguarded memcpy was a stack-buffer
+// overflow. The fix clamps `detailSize` before the copy.
+//
+// We exercise the production function via a friend-shim (UNIT_TEST gate in
+// AtakPluginModule.h). cloneTAKPacketData() doesn't touch `this` state, so
+// no global setup beyond initializeTestEnvironment() is required.
+
+class AtakPluginTestShim : public AtakPluginModule
+{
+  public:
+    meshtastic_TAKPacket call_cloneTAKPacketData(meshtastic_TAKPacket *t) { return cloneTAKPacketData(t); }
+};
+
+// detail buffer size advertised by the proto (PB_BYTES_ARRAY_T(220)). We sizeof
+// a zero-initialized temporary so the test doesn't go stale if the proto's
+// max byte-array size ever changes.
+static size_t detail_buffer_max()
+{
+    meshtastic_TAKPacket probe = meshtastic_TAKPacket_init_zero;
+    return sizeof(probe.payload_variant.detail.bytes);
+}
+
+/**
+ * Detail clone with size = 0 — round-trips intact, sets the right oneof tag.
+ */
+void test_clone_detail_zero_size(void)
+{
+    AtakPluginTestShim shim;
+    meshtastic_TAKPacket src = meshtastic_TAKPacket_init_zero;
+    src.which_payload_variant = meshtastic_TAKPacket_detail_tag;
+    src.payload_variant.detail.size = 0;
+
+    meshtastic_TAKPacket cloned = shim.call_cloneTAKPacketData(&src);
+    TEST_ASSERT_EQUAL_UINT(meshtastic_TAKPacket_detail_tag, cloned.which_payload_variant);
+    TEST_ASSERT_EQUAL_size_t(0, cloned.payload_variant.detail.size);
+}
+
+/**
+ * Detail clone with a typical undersized payload — copies verbatim.
+ */
+void test_clone_detail_undersized(void)
+{
+    AtakPluginTestShim shim;
+    meshtastic_TAKPacket src = meshtastic_TAKPacket_init_zero;
+    src.which_payload_variant = meshtastic_TAKPacket_detail_tag;
+    src.payload_variant.detail.size = 50;
+    for (size_t i = 0; i < 50; i++)
+        src.payload_variant.detail.bytes[i] = (uint8_t)(i ^ 0xAA);
+
+    meshtastic_TAKPacket cloned = shim.call_cloneTAKPacketData(&src);
+    TEST_ASSERT_EQUAL_size_t(50, cloned.payload_variant.detail.size);
+    for (size_t i = 0; i < 50; i++)
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)(i ^ 0xAA), cloned.payload_variant.detail.bytes[i]);
+}
+
+/**
+ * Detail clone with size exactly equal to the buffer — boundary case, must
+ * pass through unmodified (the bounds-check uses `>`, not `>=`).
+ */
+void test_clone_detail_exact_max(void)
+{
+    const size_t kDetailMax = detail_buffer_max();
+    AtakPluginTestShim shim;
+    meshtastic_TAKPacket src = meshtastic_TAKPacket_init_zero;
+    src.which_payload_variant = meshtastic_TAKPacket_detail_tag;
+    src.payload_variant.detail.size = kDetailMax;
+    for (size_t i = 0; i < kDetailMax; i++)
+        src.payload_variant.detail.bytes[i] = (uint8_t)(i & 0xFF);
+
+    meshtastic_TAKPacket cloned = shim.call_cloneTAKPacketData(&src);
+    TEST_ASSERT_EQUAL_size_t(kDetailMax, cloned.payload_variant.detail.size);
+    for (size_t i = 0; i < kDetailMax; i++)
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)(i & 0xFF), cloned.payload_variant.detail.bytes[i]);
+}
+
+/**
+ * REGRESSION: detail clone with a peer-declared size > 220 must clamp to 220
+ * and not corrupt memory. Pre-fix this was a stack-buffer overflow from any
+ * unauthenticated mesh peer.
+ *
+ * If a future change drops the bounds-check, this test fails on the size
+ * assertion (and likely also crashes / triggers ASAN, since memcpy reads
+ * past the end of `src.payload_variant.detail.bytes`).
+ */
+void test_clone_detail_oversized_clamped(void)
+{
+    const size_t kDetailMax = detail_buffer_max();
+    AtakPluginTestShim shim;
+    meshtastic_TAKPacket src = meshtastic_TAKPacket_init_zero;
+    src.which_payload_variant = meshtastic_TAKPacket_detail_tag;
+
+    // Forge an oversized declared size — what an attacker would send.
+    src.payload_variant.detail.size = (pb_size_t)(kDetailMax + 80);
+    for (size_t i = 0; i < kDetailMax; i++)
+        src.payload_variant.detail.bytes[i] = (uint8_t)(0xC0 + (i & 0x3F));
+
+    meshtastic_TAKPacket cloned = shim.call_cloneTAKPacketData(&src);
+    // Must be clamped to the buffer size, not the attacker-declared size.
+    TEST_ASSERT_EQUAL_size_t(kDetailMax, cloned.payload_variant.detail.size);
+    for (size_t i = 0; i < kDetailMax; i++)
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)(0xC0 + (i & 0x3F)), cloned.payload_variant.detail.bytes[i]);
+}
+
 void setup()
 {
-    // NOTE!!! Wait for >2 secs
-    // if board doesn't support software reset via Serial.DTR/RTS
-    testDelay(10);
-    testDelay(2000);
+    initializeTestEnvironment();
 
     UNITY_BEGIN();
     RUN_TEST(test_normal_string);
@@ -210,6 +317,10 @@ void setup()
     RUN_TEST(test_single_char);
     RUN_TEST(test_callsign_field_size);
     RUN_TEST(test_data_at_buffer_end);
+    RUN_TEST(test_clone_detail_zero_size);
+    RUN_TEST(test_clone_detail_undersized);
+    RUN_TEST(test_clone_detail_exact_max);
+    RUN_TEST(test_clone_detail_oversized_clamped);
     exit(UNITY_END());
 }
 

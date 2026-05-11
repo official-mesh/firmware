@@ -1,11 +1,13 @@
 #pragma once
 
+#include "FskParams.h"
 #include "MemoryPool.h"
 #include "MeshTypes.h"
 #include "Observer.h"
 #include "PointerQueue.h"
 #include "airtime.h"
 #include "error.h"
+#include <atomic>
 #include <memory>
 
 #if HAS_LORA_FEM
@@ -236,6 +238,202 @@ class RadioInterface
     /// Some boards (1st gen Pinetab Lora module) have broken IRQ wires, so we need to poll via i2c registers
     virtual bool isIRQPending() { return false; }
 
+    /**
+     * If the radio chip exposes a factory-burned 64-bit EUI (LR1110 family),
+     * write the 8 bytes into out[] and return true. SX126x and other chips
+     * with no UID register return false; out[] is left untouched.
+     *
+     * Used by the HardwareInventoryModule to surface the radio EUI as a
+     * supplementary inventory accessor on LR1110-equipped boards. The
+     * canonical inventory ID is always the MCU OTP (see PlatformUID.h);
+     * the radio EUI is auxiliary.
+     */
+    virtual bool getRadioEUI(uint8_t out[8])
+    {
+        (void)out;
+        return false;
+    }
+
+    /**
+     * Switch the radio out of LoRa and into GFSK mode with the given
+     * config. Returns true on success, false if the radio doesn't
+     * support runtime FSK switching (the default base implementation).
+     *
+     * After fskBegin succeeds, the chip is in FSK mode. The caller is
+     * responsible for calling fskEnd() to return to LoRa before any
+     * normal mesh traffic resumes; until then no LoRa packets will be
+     * sent or received. Used by FskSideChannelModule (port 362).
+     */
+    virtual bool fskBegin(const FskParams &p)
+    {
+        (void)p;
+        return false;
+    }
+
+    /**
+     * Transmit a raw FSK frame. Blocks until sent or error. The radio
+     * must already be in FSK mode (fskBegin previously succeeded).
+     * Returns the underlying RadioLib error code; 0 on success.
+     */
+    virtual int16_t fskTransmit(const uint8_t *data, size_t len)
+    {
+        (void)data;
+        (void)len;
+        return -1;
+    }
+
+    /**
+     * Receive a single FSK frame, blocking up to timeoutMs. The radio
+     * must already be in FSK mode.
+     *
+     * On success returns the RadioLib error code 0 and writes the frame
+     * length to *outLen, RSSI to *outRssi (if non-null). On timeout
+     * returns the RadioLib timeout error.
+     */
+    virtual int16_t fskReceive(uint8_t *buf, size_t cap, size_t *outLen, uint32_t timeoutMs, int16_t *outRssi)
+    {
+        (void)buf;
+        (void)cap;
+        (void)outLen;
+        (void)timeoutMs;
+        (void)outRssi;
+        return -1;
+    }
+
+    /**
+     * Restore LoRa mode and resume normal mesh receive. Must be called
+     * to undo a successful fskBegin. After this returns true, normal
+     * mesh traffic flows again.
+     */
+    virtual bool fskEnd() { return false; }
+
+    /**
+     * Multi-SF / multi-channel passive scan support (port 358 RAW_RECV
+     * cap-hi bit 2, B1).  Switch the LoRa radio onto a transient
+     * (cf_hz, sf, bw_khz) slot for the caller to dwell on.
+     *
+     *  - cf_hz   : carrier frequency in hertz (e.g. 903_000_000).
+     *  - sf      : LoRa spreading factor (7..12).
+     *  - bw_khz  : bandwidth in kHz (typically 125 / 250 / 500).
+     *
+     * Returns true on success, false if the radio family cannot
+     * runtime-retune.  Default base implementation returns false.
+     * Caller must invoke ``scanEnd()`` to restore the operator's
+     * configured LoRa channel before normal mesh traffic resumes.
+     *
+     * Concurrency: must be called with the TX path muted
+     * (BlackoutModule sticky mute is the recommended cooperator), and
+     * never re-entrantly while a scan is in progress.  RawRecvModule
+     * (port 358) drives this from its OSThread runOnce(), so the
+     * mesh-stack TX gate sees a quiescent radio for the dwell window.
+     */
+    virtual bool scanBegin(uint32_t cf_hz, uint8_t sf, uint16_t bw_khz)
+    {
+        (void)cf_hz;
+        (void)sf;
+        (void)bw_khz;
+        return false;
+    }
+
+    /**
+     * Restore the operator's configured LoRa channel after a successful
+     * ``scanBegin()`` chain.  After this returns true, normal mesh
+     * traffic flows again.  Returns false on radios that don't support
+     * scan retuning, or on a low-level RadioLib error.
+     */
+    virtual bool scanEnd() { return false; }
+
+    /**
+     * Per-packet RF metadata captured at addReceiveMetadata() time and
+     * looked up later by RawRecvModule (port 358) when packing the v2
+     * observation header.
+     *
+     * The RX worker thread snapshots into a small (from, id)-keyed ring
+     * because the packet is enqueued and may not be consumed by the
+     * RawRecvModule before the next RX overwrites the radio's status
+     * registers. The ring is small (4 entries); a missing match means
+     * the metadata aged out and the observation goes out with the
+     * matching ext_flags bit cleared.
+     *
+     * **Single-RX-flow invariant.** Each receive event must produce at
+     * most one recordRxRfMeta() call before the matching packet is
+     * dispatched, and the matching packet must be looked up at most
+     * once. The (from, id) tuple is not unique on its own — Meshtastic
+     * preserves the originator's id across rebroadcasts, so a relayed
+     * copy of the same originator packet legitimately collides with the
+     * original — and the ring's highest-seq tie-break only restores
+     * "most-recent reception wins" if the producer and consumer fire in
+     * the same order as the underlying RX events. A future refactor
+     * that fans an RX out to multiple producers, or replays the same
+     * MeshPacket through dispatch more than once, would break the
+     * tie-break and start misattributing CFO between hops; if you're
+     * adding a parallel RX path, design a non-(from,id) correlator
+     * (e.g. a monotonic per-RX sequence stamp threaded through
+     * MeshPacket) instead of widening this ring.
+     *
+     * Concurrency: the producer is the radio worker thread (single
+     * writer); the consumer is the router/dispatch thread (single
+     * reader). A seqlock-style sequence stamp on each slot lets the
+     * reader detect torn reads (writer mid-update) and pick the
+     * highest-seq match.
+     */
+    struct RxRfMeta {
+        uint32_t from;            // mp->from
+        uint32_t id;              // mp->id
+        int32_t  cfoHz;           // signed Hz
+        bool     cfoValid;
+        int8_t   noiseFloorDbm;   // INT8_MIN if not measured
+        bool     noiseFloorValid;
+    };
+
+    /// Snapshot RF metadata for the just-received packet. Called by each
+    /// RadioLib subclass from addReceiveMetadata(); the RawRecvModule
+    /// looks the data up by (from, id).
+    void recordRxRfMeta(uint32_t from, uint32_t id, int32_t cfoHz, bool cfoValid,
+                        int8_t noiseFloorDbm = INT8_MIN, bool noiseFloorValid = false);
+
+    /// Look up the most recent matching snapshot. Returns true and fills
+    /// *out if found; false otherwise (caller treats the match as
+    /// "metadata unavailable" and clears the corresponding ext_flags bits).
+    bool lookupRxRfMeta(uint32_t from, uint32_t id, RxRfMeta *out) const;
+
+    /// Read the operator's currently-configured LoRa modem parameters.
+    /// All fields are filled best-effort; freq_hz comes from the saved
+    /// center frequency (MHz scaled to Hz). Always returns true on
+    /// configured radios — the caller decides whether MODEM_CONFIG_VALID
+    /// applies (currently: yes whenever sf is in 5..12).
+    void getModemConfig(uint8_t *outSf, uint32_t *outBwHz, uint8_t *outCr,
+                        uint32_t *outFreqHz, uint16_t *outPreambleLen) const;
+
+    /**
+     * Identifies the radio family so a host querying device-errors
+     * (RadioDiagnosticsModule, port 363) knows how to decode the
+     * 16-bit chip-specific error bitmap.
+     *
+     * 0 = unknown / unsupported
+     * 1 = SX126x family (SX1261 / SX1262 / SX1268)
+     * 2 = LR11x0 family (LR1110 / LR1120 / LR1121)
+     */
+    virtual uint8_t getRadioFamily() const { return 0; }
+
+    /**
+     * Read the chip's latched device-error bitmap. The bit layout is
+     * chip-specific — the host correlates with `getRadioFamily()` to
+     * decode. Returns true if the read succeeded and *out is valid;
+     * false if the radio doesn't support this query.
+     */
+    virtual bool getDeviceErrors(uint16_t *out)
+    {
+        (void)out;
+        return false;
+    }
+
+    /**
+     * Clear the chip's latched device-error bitmap. Returns true on
+     * success.
+     */
+    virtual bool clearDeviceErrors() { return false; }
+
     // Whether we use the default frequency slot given our LoRa config (region and modem preset)
     static bool uses_default_frequency_slot;
 
@@ -256,8 +454,23 @@ class RadioInterface
   protected:
     int8_t power = 17; // Set by applyModemConfig()
 
-    float savedFreq;
-    uint32_t savedChannelNum;
+    /// Recent-RX metadata ring backing recordRxRfMeta / lookupRxRfMeta.
+    /// 4 slots is enough for any plausible inter-packet processing lag —
+    /// LoRa airtime makes back-to-back RX in under a few ms unrealistic.
+    /// Each slot pairs the value with a seqlock-style sequence stamp the
+    /// reader uses to detect torn writes (see RxRfMeta doc above).
+    /// `seq == 0` means the slot is empty / mid-write.
+    struct RxRfMetaSlot {
+        RxRfMeta data{};
+        std::atomic<uint32_t> seq{0};
+    };
+    static constexpr size_t RX_RF_META_RING = 4;
+    RxRfMetaSlot rxRfMetaRing[RX_RF_META_RING];
+    size_t       rxRfMetaNext = 0;
+    std::atomic<uint32_t> rxRfMetaSeqCounter{0};
+
+    float savedFreq = 0.0f;
+    uint32_t savedChannelNum = 0;
 
     /***
      * given a packet set sendingPacket and decode the protobufs into radiobuf.  Returns # of bytes to send (including the

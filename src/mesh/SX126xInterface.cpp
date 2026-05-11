@@ -3,6 +3,10 @@
 #include "configuration.h"
 #include "error.h"
 #include "mesh/NodeDB.h"
+#include <math.h>  // isfinite, lroundf — used in addReceiveMetadata to validate the radio's CFO read
+#if HAS_RFFI_COUNTERMEASURES
+#include "modules/RfFingerprintCountermeasuresModule.h"
+#endif
 #ifdef ARCH_PORTDUINO
 #include "PortduinoGlue.h"
 #endif
@@ -299,7 +303,15 @@ template <typename T> void SX126xInterface<T>::addReceiveMetadata(meshtastic_Mes
     // LOG_DEBUG("PacketStatus %x", lora.getPacketStatus());
     mp->rx_snr = lora.getSNR();
     mp->rx_rssi = lround(lora.getRSSI());
-    LOG_DEBUG("Corrected frequency offset: %f", lora.getFrequencyError());
+    // Snapshot CFO into the RawRecvModule (port 358) per-packet RF metadata
+    // ring before the next RX overwrites the radio's status registers.
+    // RadioLib reads SX126x reg 0x076B–0x076D and applies the bandwidth
+    // scaling (datasheet §15.5) — we just clamp + cast to int32_t Hz.
+    const float cfoFloat = lora.getFrequencyError();
+    const bool  cfoValid = isfinite(cfoFloat);
+    const int32_t cfoHz  = cfoValid ? (int32_t)lroundf(cfoFloat) : 0;
+    recordRxRfMeta(mp->from, mp->id, cfoHz, cfoValid);
+    LOG_DEBUG("Corrected frequency offset: %f", cfoFloat);
 }
 
 /** We override to turn on transmitter power as needed.
@@ -308,6 +320,52 @@ template <typename T> void SX126xInterface<T>::configHardwareForSend()
 {
     setTransmitEnable(true);
     RadioLibInterface::configHardwareForSend();
+#if HAS_RFFI_COUNTERMEASURES
+    // C2: per-packet RFFI dither.  Generate fresh random offsets each TX,
+    // apply via lora.setOutputPower / setPreambleLength / setFrequency,
+    // and rely on the matching restore in startReceive() to put the radio
+    // back on the operator's configured channel.  When PriorityTx is
+    // mid-burst, RadioLibInterface::priorityTxOverridesActive is true and
+    // we leave the radio's preamble/power/CF alone — the burst owns those
+    // for its duration and any dither on top would clobber its overrides.
+    const bool priorityBurstInFlight =
+        RadioLibInterface::instance != nullptr && RadioLibInterface::instance->priorityTxOverridesActive;
+    if (!priorityBurstInFlight && rfFingerprintCountermeasuresModule && rfFingerprintCountermeasuresModule->isEnabled()) {
+        const uint8_t mask = rfFingerprintCountermeasuresModule->ditherMask();
+        if (mask & 0x01) {
+            const int neg = rfFingerprintCountermeasuresModule->pwrNegQ4();
+            const int pos = rfFingerprintCountermeasuresModule->pwrPosQ4();
+            // Q4 dB → 1 LSB = 0.0625 dB.  Random offset in
+            // [-neg, +pos] / 16 dB; clamped DOWN against the configured
+            // power so we never raise above the operator's regulatory headroom.
+            // RadioLib's setOutputPower takes int8_t dB so we have to round
+            // the Q4 random offset to whole dB; round-to-nearest (rather
+            // than truncate-toward-zero) so the operator-set Q4 range is
+            // realised symmetrically — Q4=24 (1.5 dB) rounds to 2 half the
+            // time and 1 the other half, matching the advertised precision.
+            const int range = neg + pos;
+            const int rndQ4 = (range > 0) ? ((int)random(range + 1) - neg) : 0;
+            const int deltaDb = (rndQ4 + (rndQ4 >= 0 ? 8 : -8)) / 16;
+            int newPwr = (int)power + deltaDb;
+            if (newPwr > (int)power) newPwr = (int)power; // clamp UP only down to configured
+            (void)lora.setOutputPower((int8_t)newPwr);
+        }
+        if (mask & 0x02) {
+            const uint8_t jitter = rfFingerprintCountermeasuresModule->preambleJitter();
+            const uint16_t base = (preambleLength >= 6) ? preambleLength : 8;
+            const uint16_t add = (jitter > 0) ? (uint16_t)random(jitter + 1) : 0;
+            (void)lora.setPreambleLength(base + add);
+        }
+        if (mask & 0x04) {
+            const int16_t cfMaxHz = (int16_t)rfFingerprintCountermeasuresModule->cfMaxHz();
+            if (cfMaxHz > 0) {
+                const int16_t deltaHz = (int16_t)random(2 * cfMaxHz + 1) - cfMaxHz;
+                const float deltaMHz = (float)deltaHz / 1000000.0f;
+                (void)lora.setFrequency(getFreq() + deltaMHz);
+            }
+        }
+    }
+#endif
 }
 
 // For power draw measurements, helpful to force radio to stay sleeping
@@ -321,6 +379,20 @@ template <typename T> void SX126xInterface<T>::startReceive()
 
     setTransmitEnable(false);
     setStandby();
+
+#if HAS_RFFI_COUNTERMEASURES
+    // C2 restore: a previous TX may have dithered output power, preamble
+    // length, or carrier frequency.  Re-assert the operator's configured
+    // values so the next RX is on the canonical channel.  These calls are
+    // cheap when RFFI is disabled (mask == 0 path in configHardwareForSend
+    // never poked the radio), but doing them unconditionally costs only
+    // a handful of register writes and keeps the invariant simple.
+    if (rfFingerprintCountermeasuresModule && rfFingerprintCountermeasuresModule->isEnabled()) {
+        (void)lora.setOutputPower(power);
+        (void)lora.setPreambleLength(preambleLength);
+        (void)lora.setFrequency(getFreq());
+    }
+#endif
 
     // We use a 16 bit preamble so this should save some power by letting radio sit in standby mostly.
     int err = lora.startReceiveDutyCycleAuto(preambleLength, 8, MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS);
@@ -376,6 +448,209 @@ template <typename T> bool SX126xInterface<T>::isActivelyReceiving()
     // The IRQ status will be cleared when we start our read operation. Check if we've started a header, but haven't yet
     // received and handled the interrupt for reading the packet/handling errors.
     return receiveDetected(lora.getIrqFlags(), RADIOLIB_SX126X_IRQ_HEADER_VALID, RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED);
+}
+
+// ---------------- FSK side-channel mode (port 362) ----------------
+//
+// fskBegin / fskTransmit / fskReceive / fskEnd transition the radio out of
+// LoRa and into RadioLib's GFSK packet type, run a synchronous TX or RX, and
+// then restore LoRa receive. While in FSK mode no LoRa packets flow through
+// the radio — see FskSideChannelModule (port 362) and PRIVATE_PORTS.md for
+// the wire-format and threading caveats.
+
+template <typename T> bool SX126xInterface<T>::fskBegin(const FskParams &p)
+{
+    setStandby(); // cancels TX/RX, disables IRQ callback
+
+    const float br = (float)p.bitrateBps / 1000.0f;
+    const float freqDev = (float)p.freqDevHz / 1000.0f;
+    const float rxBw = (float)p.rxBwHz / 1000.0f;
+    const uint16_t preamble = p.preambleBits;
+    const bool useLDO = false; // matches init()
+
+    int16_t err = lora.beginFSK(br, freqDev, rxBw, preamble, tcxoVoltage, useLDO);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("SX126x beginFSK %s%d", radioLibErr, err);
+        return false;
+    }
+
+    const float freqMhz = (p.freqHz != 0) ? ((float)p.freqHz / 1000000.0f) : getFreq();
+    err = lora.setFrequency(freqMhz);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("SX126x FSK setFrequency %s%d", radioLibErr, err);
+        return false;
+    }
+
+    err = lora.setOutputPower(p.powerDbm);
+    if (err != RADIOLIB_ERR_NONE)
+        LOG_WARN("SX126x FSK setOutputPower %s%d", radioLibErr, err);
+
+    if (p.syncWordLen > 0 && p.syncWordLen <= 8) {
+        err = lora.setSyncWord(const_cast<uint8_t *>(p.syncWord), p.syncWordLen);
+        if (err != RADIOLIB_ERR_NONE)
+            LOG_WARN("SX126x FSK setSyncWord %s%d", radioLibErr, err);
+    }
+
+    err = lora.setWhitening((p.flags & FSK_FLAG_WHITENING) != 0);
+    if (err != RADIOLIB_ERR_NONE)
+        LOG_DEBUG("SX126x FSK setWhitening %s%d", radioLibErr, err);
+
+    // CRC: 0 = off, 2 = 16-bit. RadioLib's CCITT defaults are fine when on.
+    err = lora.setCRC((p.flags & FSK_FLAG_CRC) ? 2 : 0);
+    if (err != RADIOLIB_ERR_NONE)
+        LOG_DEBUG("SX126x FSK setCRC %s%d", radioLibErr, err);
+
+    LOG_INFO("SX126x FSK begin: br=%.1fkbps dev=%.1fkHz bw=%.1fkHz pwr=%ddBm syncLen=%u", br, freqDev, rxBw, (int)p.powerDbm,
+             (unsigned)p.syncWordLen);
+    return true;
+}
+
+template <typename T> int16_t SX126xInterface<T>::fskTransmit(const uint8_t *data, size_t len)
+{
+    setTransmitEnable(true);
+    const int16_t err = lora.transmit(const_cast<uint8_t *>(data), len);
+    setTransmitEnable(false);
+    if (err != RADIOLIB_ERR_NONE)
+        LOG_WARN("SX126x FSK transmit %s%d", radioLibErr, err);
+    return err;
+}
+
+template <typename T>
+int16_t SX126xInterface<T>::fskReceive(uint8_t *buf, size_t cap, size_t *outLen, uint32_t timeoutMs, int16_t *outRssi)
+{
+    setTransmitEnable(false);
+    setStandby();
+
+    int16_t err = lora.startReceive();
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("SX126x FSK startReceive %s%d", radioLibErr, err);
+        return err;
+    }
+
+    const uint32_t deadline = millis() + timeoutMs;
+    while ((int32_t)(deadline - millis()) > 0) {
+        if (lora.getIrqFlags() & RADIOLIB_SX126X_IRQ_RX_DONE) {
+            size_t pktLen = lora.getPacketLength();
+            if (pktLen > cap)
+                pktLen = cap;
+            err = lora.readData(buf, pktLen);
+            if (err == RADIOLIB_ERR_NONE) {
+                *outLen = pktLen;
+                if (outRssi)
+                    *outRssi = (int16_t)lround(lora.getRSSI());
+            }
+            return err;
+        }
+        delay(2); // yield to scheduler
+    }
+
+    setStandby();
+    return RADIOLIB_ERR_RX_TIMEOUT;
+}
+
+template <typename T> bool SX126xInterface<T>::fskEnd()
+{
+    setStandby();
+
+    const bool useLDO = false;
+    int16_t err = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage, useLDO);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_ERROR("SX126x return-to-LoRa %s%d", radioLibErr, err);
+        return false;
+    }
+
+    // Re-apply the same LoRa-side knobs that init() does after begin().
+    lora.setCurrentLimit(currentLimit);
+    lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
+    lora.setCRC(RADIOLIB_SX126X_LORA_CRC_ON);
+    module.SPIsetRegValue(0x8B5, 0x01, 0, 0); // RX-improvement patch (mirrors init)
+
+    startReceive();
+    return true;
+}
+
+// ---------------- Multi-SF passive scan (port 358 cap-hi bit 2, B1) ------
+//
+// scanBegin / scanEnd transition the LoRa radio onto a transient
+// (cf_hz, sf, bw_khz) slot and back. They reuse the same return-to-LoRa
+// dance as fskEnd() — call lora.begin() with the desired params and the
+// SX126x re-initialises into RX on the new channel — but stay within
+// LoRa mode the whole time so the ISR pipeline still feeds packets to
+// RawRecvModule.  The caller (RawRecvControlModule's scan thread) is
+// responsible for keeping TX muted during the scan via
+// BlackoutModule's sticky-mute.
+template <typename T> bool SX126xInterface<T>::scanBegin(uint32_t cf_hz, uint8_t sf, uint16_t bw_khz)
+{
+    setStandby();
+    const float freqMhz = (float)cf_hz / 1000000.0f;
+    const float bwKhzF = (float)bw_khz;
+    const bool useLDO = false;
+    int16_t err = lora.begin(freqMhz, bwKhzF, sf, cr, syncWord, power, preambleLength, tcxoVoltage, useLDO);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("SX126x scan begin freq=%.3fMHz sf=%u bw=%ukHz %s%d", freqMhz, (unsigned)sf, (unsigned)bw_khz,
+                 radioLibErr, err);
+        return false;
+    }
+    lora.setCurrentLimit(currentLimit);
+    lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
+    lora.setCRC(RADIOLIB_SX126X_LORA_CRC_ON);
+    module.SPIsetRegValue(0x8B5, 0x01, 0, 0);
+
+    startReceive();
+    LOG_INFO("SX126x scan: cf=%.3fMHz sf=%u bw=%ukHz", freqMhz, (unsigned)sf, (unsigned)bw_khz);
+    return true;
+}
+
+template <typename T> bool SX126xInterface<T>::scanEnd()
+{
+    setStandby();
+    const bool useLDO = false;
+    int16_t err = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage, useLDO);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_ERROR("SX126x scan return %s%d", radioLibErr, err);
+        return false;
+    }
+    lora.setCurrentLimit(currentLimit);
+    lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
+    lora.setCRC(RADIOLIB_SX126X_LORA_CRC_ON);
+    module.SPIsetRegValue(0x8B5, 0x01, 0, 0);
+
+    startReceive();
+    LOG_INFO("SX126x scan end: restored cf=%.3fMHz sf=%u bw=%.1fkHz", getFreq(), (unsigned)sf, bw);
+    return true;
+}
+
+// ---------------- Device-errors telemetry (port 363) ----------------
+//
+// RadioLib's getDeviceErrors / clearDeviceErrors on SX126x are both
+// `protected`, same situation as LR11x0::getChipEui — drop to the raw
+// SPI primitives instead. The opcode + framing matches the in-RadioLib
+// SX126x_commands.cpp implementation byte-for-byte.
+
+template <typename T> bool SX126xInterface<T>::getDeviceErrors(uint16_t *out)
+{
+    if (!out)
+        return false;
+    uint8_t buf[2] = {0, 0};
+    int16_t err = module.SPIreadStream(RADIOLIB_SX126X_CMD_GET_DEVICE_ERRORS, buf, 2);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_DEBUG("SX126x GET_DEVICE_ERRORS %s%d", radioLibErr, err);
+        return false;
+    }
+    *out = ((uint16_t)buf[0] << 8) | (uint16_t)buf[1]; // chip returns big-endian
+    return true;
+}
+
+template <typename T> bool SX126xInterface<T>::clearDeviceErrors()
+{
+    // SX126x clear-device-errors takes two NOP parameter bytes after the opcode.
+    const uint8_t nopArgs[2] = {RADIOLIB_SX126X_CMD_NOP, RADIOLIB_SX126X_CMD_NOP};
+    int16_t err = module.SPIwriteStream(RADIOLIB_SX126X_CMD_CLEAR_DEVICE_ERRORS, nopArgs, 2);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_DEBUG("SX126x CLEAR_DEVICE_ERRORS %s%d", radioLibErr, err);
+        return false;
+    }
+    return true;
 }
 
 template <typename T> bool SX126xInterface<T>::sleep()

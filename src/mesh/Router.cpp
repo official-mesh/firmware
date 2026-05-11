@@ -10,6 +10,8 @@
 #include "main.h"
 #include "mesh-pb-constants.h"
 #include "meshUtils.h"
+#include "modules/HopObfuscationModule.h"
+#include "modules/OriginatorTxJitterModule.h"
 #include "modules/RoutingModule.h"
 #if HAS_TRAFFIC_MANAGEMENT
 #include "modules/TrafficManagementModule.h"
@@ -18,6 +20,9 @@
 #include "mqtt/MQTT.h"
 #endif
 #include "Default.h"
+#ifdef ARCH_ESP32
+#include <Preferences.h>
+#endif
 #if ARCH_PORTDUINO
 #include "Throttle.h"
 #include "platform/portduino/PortduinoGlue.h"
@@ -183,14 +188,13 @@ void Router::enqueueReceivedMessage(meshtastic_MeshPacket *p)
 
 /// Generate a unique packet id
 // FIXME, move this someplace better
+static uint32_t rollingPacketId;
+static bool packetIdDidInit = false;
+
 PacketId generatePacketId()
 {
-    static uint32_t rollingPacketId; // Note: trying to keep this in noinit didn't help for working across reboots
-    static bool didInit = false;
-
-    if (!didInit) {
-        didInit = true;
-
+    if (!packetIdDidInit) {
+        packetIdDidInit = true;
         // pick a random initial sequence number at boot (to prevent repeated reboots always starting at 0)
         // Note: we mask the high order bit to ensure that we never pass a 'negative' number to random
         rollingPacketId = random(UINT32_MAX & 0x7fffffff);
@@ -203,6 +207,13 @@ PacketId generatePacketId()
     PacketId id = rollingPacketId | random(UINT32_MAX & 0x7fffffff) << 10; // top 22 bits
     LOG_DEBUG("Partially randomized packet id %u", id);
     return id;
+}
+
+void scramblePacketId()
+{
+    packetIdDidInit = true; // prevent generatePacketId from overwriting on next call
+    rollingPacketId = random(UINT32_MAX & 0x7fffffff);
+    LOG_DEBUG("Packet ID counter scrambled to %u", rollingPacketId);
 }
 
 meshtastic_MeshPacket *Router::allocForSending()
@@ -226,6 +237,41 @@ meshtastic_MeshPacket *Router::allocForSending()
 void Router::sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit,
                         bool ackWantsAck)
 {
+    // NAK-code uniformity: when privacy mode is active, replace any non-NONE
+    // error code with a uniform random sample from a curated "plausible
+    // anywhere" subset.  The cleartext error_reason field would otherwise leak
+    // local state — PKI failures, channel mismatches, retx exhaustion — to
+    // anyone who can decrypt the channel, exactly the adversary the privacy
+    // mode posture targets.  The subset is the same on every node running this
+    // firmware, so an observer cannot infer which node emitted a given masked
+    // NAK from the code alone (which is the inference the original codes leaked).
+    //
+    // Success ACKs (err == NONE) are not masked — their semantics are required
+    // for matching request_id/reply_id pairs.  Senders of a failed delivery
+    // get a generic delivery-failed signal without the reason; the receiver
+    // still knows internally what went wrong, only the wire signal is degraded.
+    //
+    // Codes excluded from the subset (and reasons): NONE (success, not a NAK);
+    // NO_INTERFACE / TOO_LARGE / BAD_REQUEST (context-specific — suspicious
+    // if seen on routine traffic); PKI_* (only on PKI DMs, would tag synthetic
+    // NAKs as implausible on non-PKI channels); NOT_AUTHORIZED /
+    // RATE_LIMIT_EXCEEDED / ADMIN_* (admin- or context-specific).  NO_CHANNEL
+    // *is* in the subset — it appears organically in mixed-deployment
+    // networks where overlapping but non-identical channel sets are routine.
+    if (err != meshtastic_Routing_Error_NONE && nodeDB->isPrivacyModeEnabled()) {
+        static const meshtastic_Routing_Error nakUniformSubset[] = {
+            meshtastic_Routing_Error_NO_ROUTE,
+            meshtastic_Routing_Error_GOT_NAK,
+            meshtastic_Routing_Error_TIMEOUT,
+            meshtastic_Routing_Error_MAX_RETRANSMIT,
+            meshtastic_Routing_Error_NO_RESPONSE,
+            meshtastic_Routing_Error_DUTY_CYCLE_LIMIT,
+            meshtastic_Routing_Error_NO_CHANNEL,
+        };
+        constexpr size_t N = sizeof(nakUniformSubset) / sizeof(nakUniformSubset[0]);
+        err = nakUniformSubset[(size_t)random(0, (long)N)];
+    }
+
     routingModule->sendAckNak(err, to, idFrom, chIndex, hopLimit, ackWantsAck);
 }
 
@@ -255,6 +301,10 @@ meshtastic_QueueStatus Router::getQueueStatus()
 
 ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
 {
+#ifdef DEBUG_PHONE_LATENCY
+    if (src == RX_SRC_USER)
+        LOG_DEBUG("[phone-lat] sendLocal portnum=%u t=%u", p->decoded.portnum, (unsigned)millis());
+#endif
     if (p->to == 0) {
         LOG_ERROR("Packet received with to: of 0!");
     }
@@ -289,6 +339,14 @@ ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
         // counts and we want this message to get through the whole mesh, so use the default.
         if (src == RX_SRC_USER && p->want_ack && p->hop_limit == 0) {
             p->hop_limit = Default::getConfiguredOrDefaultHopLimit(config.lora.hop_limit);
+        }
+
+        // Originator TX jitter: hold originated packets for a uniform random pre-TX delay
+        // so an observer cannot correlate a local user action with the over-the-air emission.
+        // Local-loopback delivery and pre-flight bookkeeping (above) already happened; only
+        // the dispatch to send() is deferred. Module re-injects via router->send() on drain.
+        if (originatorTxJitterModule && isFromUs(p) && originatorTxJitterModule->maybeDefer(p)) {
+            return ERRNO_OK;
         }
 
         return send(p);
@@ -355,9 +413,66 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
     p->from = getFrom(p);
 
     p->relay_node = nodeDB->getLastByteOfNodeNum(getNodeNum()); // set the relayer to us
+
+    // Hop obfuscation: replace our real last-byte ID with a random value for relayed packets
+    // so that listeners cannot fingerprint us as a relay node. Applied after the real value
+    // is recorded (wasSeenRecently in FloodingRouter::send runs before we get here).
+    if (!isFromUs(p) && hopObfuscationModule && hopObfuscationModule->isEnabled()) {
+        p->relay_node = (uint8_t)random(1, 256); // 1-255, avoiding NO_RELAY_NODE=0
+    }
+
     // If we are the original transmitter, set the hop limit with which we start
-    if (isFromUs(p))
+    if (isFromUs(p)) {
         p->hop_start = p->hop_limit;
+
+        // When privacy mode is active, sample from the configured weight table to decide
+        // how many apparent hops to consume, making our transmissions look like relayed
+        // traffic rather than originating packets.
+        if (nodeDB->isPrivacyModeEnabled()) {
+            const uint8_t *w = nodeDB->privacyHopWeights;
+            uint32_t total = (uint32_t)w[0] + w[1] + w[2] + w[3];
+            uint8_t offset = 0;
+            if (total > 0) {
+                uint32_t r = random(0, total);
+                uint32_t cum = 0;
+                for (int i = 0; i < 4; i++) {
+                    cum += w[i];
+                    if (r < cum) { offset = (uint8_t)i; break; }
+                }
+            }
+            if (offset > 0) {
+                if ((uint32_t)p->hop_limit + offset <= 7) {
+                    p->hop_start = p->hop_limit + offset;
+                } else {
+                    // hop_start is capped at 3 bits (max 7); trim hop_limit to fit.
+                    p->hop_limit = 7 - offset;
+                    p->hop_start = 7;
+                }
+            }
+
+            // Relay-attribution randomisation: replace the originator's own low byte in
+            // relay_node with one sampled from a recently-heard neighbour, so observers
+            // cannot fingerprint originated packets back to this node. Empty pool → leave
+            // relay_node alone (writing 0 has defined wire-format meaning, see DESIGN doc).
+            if (nodeDB->getRelayAttributionWindowSecs() > 0) {
+                uint8_t sampled = nodeDB->sampleRelayAttributionByte();
+                if (sampled != 0)
+                    p->relay_node = sampled;
+            }
+
+            // want_ack uniformity: every originated unicast carries want_ack=1 on the
+            // wire regardless of what the app requested.  An observer who can read the
+            // cleartext flags byte can no longer infer "reliable" vs "fire-and-forget"
+            // intent from the bit.  Originator retransmission state was already decided
+            // upstream by ReliableRouter::send (it saw the app's true want_ack value);
+            // the only runtime change is receiver-side — the destination always sends an
+            // ACK for unicasts from this node, and unmatched ACKs at the originator are
+            // routine and harmless.  Broadcasts already had want_ack stripped above
+            // unconditionally and are unaffected here.
+            if (!isBroadcast(p->to))
+                p->want_ack = true;
+        }
+    }
 
     // If the packet hasn't yet been encrypted, do so now (it might already be encrypted if we are just forwarding it)
 
@@ -432,20 +547,22 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
 {
     concurrency::LockGuard g(cryptLock);
 
+    if (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag)
+        return DecodeState::DECODE_SUCCESS; // If packet was already decoded just return
+
     if (config.device.rebroadcast_mode == meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY &&
         !nodeInfoLiteHasUser(nodeDB->getMeshNode(p->from))) {
         LOG_DEBUG("Node 0x%x not in nodeDB-> Rebroadcast mode KNOWN_ONLY will ignore packet", p->from);
         return DecodeState::DECODE_FAILURE;
     }
 
-    if (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag)
-        return DecodeState::DECODE_SUCCESS; // If packet was already decoded just return
-
     size_t rawSize = p->encrypted.size;
     if (rawSize > sizeof(bytes)) {
         LOG_ERROR("Packet too large to attempt decryption! (rawSize=%d > 256)", rawSize);
         return DecodeState::DECODE_FATAL;
     }
+    LOG_DEBUG("perhapsDecode: from=0x%08x id=0x%08x ch_hash=0x%02x rawSize=%u",
+              (unsigned)p->from, (unsigned)p->id, (unsigned)p->channel, (unsigned)rawSize);
     bool decrypted = false;
     ChannelIndex chIndex = 0;
 #if !(MESHTASTIC_EXCLUDE_PKI)
@@ -491,9 +608,12 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
                 // fresh copy for each decrypt attempt.
                 memcpy(bytes, p->encrypted.bytes, rawSize);
                 // Try to decrypt the packet if we can
+                LOG_DEBUG("perhapsDecode: ch=%d hash=0x%02x from=0x%08x id=0x%08x rawSize=%u",
+                          chIndex, (unsigned)p->channel, (unsigned)p->from, (unsigned)p->id, (unsigned)rawSize);
                 crypto->decrypt(p->from, p->id, rawSize, bytes);
-
-                // printBytes("plaintext", bytes, p->encrypted.size);
+                LOG_DEBUG("perhapsDecode: plain[0..7]=%02x %02x %02x %02x %02x %02x %02x %02x",
+                          bytes[0], bytes[1], bytes[2], bytes[3],
+                          bytes[4], bytes[5], bytes[6], bytes[7]);
 
                 // Take those raw bytes and convert them back into a well structured protobuf we can understand
                 meshtastic_Data decodedtmp;
@@ -502,7 +622,7 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
                     LOG_DEBUG("Invalid protobufs in received mesh packet id=0x%08x (bad psk?)", p->id);
                 } else if (decodedtmp.portnum == meshtastic_PortNum_UNKNOWN_APP) {
                     LOG_DEBUG("Invalid portnum (bad psk?)");
-#if !(MESHTASTIC_EXCLUDE_PKI)
+#if !(MESHTASTIC_EXCLUDE_PKI) && !defined(ALLOW_LEGACY_DM)
                 } else if (!owner.is_licensed && isToUs(p) && decodedtmp.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP) {
                     LOG_WARN("Rejecting legacy DM");
                     return DecodeState::DECODE_FAILURE;
@@ -775,7 +895,7 @@ void Router::handleReceived(meshtastic_MeshPacket *p, RxSource src)
 #if USERPREFS_EVENT_MODE
         shouldIgnoreNonstandardPorts = true;
 #endif
-        if (shouldIgnoreNonstandardPorts && p->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+        if (shouldIgnoreNonstandardPorts && !isToUs(p) && p->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
             !IS_ONE_OF(p->decoded.portnum, meshtastic_PortNum_TEXT_MESSAGE_APP, meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP,
                        meshtastic_PortNum_POSITION_APP, meshtastic_PortNum_NODEINFO_APP, meshtastic_PortNum_ROUTING_APP,
                        meshtastic_PortNum_TELEMETRY_APP, meshtastic_PortNum_ADMIN_APP, meshtastic_PortNum_ALERT_APP,

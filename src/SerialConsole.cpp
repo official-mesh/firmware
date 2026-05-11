@@ -110,6 +110,11 @@ void SerialConsole::flush()
 void SerialConsole::onNowHasData(uint32_t fromRadioNum)
 {
     setIntervalFromNow(0);
+    // Break the main loop out of mainDelay.delay() so the writeStream() drain
+    // happens this tick instead of waiting for the existing sleep window to
+    // expire. Without this, a phone-API reply enqueued mid-sleep would sit
+    // there until the next scheduled wake-up.
+    concurrency::mainDelay.interrupt();
 }
 
 // trigger rx of serial data

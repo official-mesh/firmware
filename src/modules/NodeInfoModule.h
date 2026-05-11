@@ -30,6 +30,21 @@ class NodeInfoModule : public ProtobufModule<meshtastic_User>, private concurren
      */
     void triggerImmediateNodeInfoCheck();
 
+    /**
+     * Reschedule the next NodeInfo broadcast to fire at a random time within
+     * the configured broadcast interval. Used after identity rotation to avoid
+     * a timing correlation between the rotation event and the first announcement.
+     */
+    void scheduleNodeInfoBroadcastRandom();
+
+    /**
+     * Clear the reply-suppression history. Called on privacy identity rotation so that
+     * the suppression oracle cannot be used to correlate pre- and post-rotation identities:
+     * an attacker who sends a crafted NodeInfo to N1 then probes post-rotation nodes for
+     * suppressed replies would otherwise be able to identify N2 = N1.
+     */
+    void clearRecentlySeen() { lastNodeInfoSeen.clear(); }
+
   protected:
     /** Called to handle a particular incoming message
 

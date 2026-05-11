@@ -26,6 +26,14 @@ bool isWifiAvailable();
 
 uint8_t getWifiDisconnectReason();
 
+#if HAS_WIFI
+// True for: configured-slot associations, the not-yet-associated state, and
+// non-WiFi platforms. False only after the open-fallback path has issued a
+// WiFi.begin() against a scan-discovered open AP. Used by the TCP API and
+// onNetworkConnected() to gate listening-side exposure on untrusted LANs.
+bool wifiCurrentNetworkTrusted();
+#endif
+
 #ifdef USE_WS5500
 // Startup Ethernet
 bool initEthernet();

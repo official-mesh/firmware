@@ -21,6 +21,10 @@ class AtakPluginModule : public ProtobufModule<meshtastic_TAKPacket>, private co
 
   private:
     meshtastic_TAKPacket cloneTAKPacketData(meshtastic_TAKPacket *t);
+
+#ifdef UNIT_TEST
+    friend class AtakPluginTestShim;
+#endif
 };
 
 extern AtakPluginModule *atakPluginModule;

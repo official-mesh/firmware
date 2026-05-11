@@ -55,8 +55,12 @@ meshtastic_TAKPacket AtakPluginModule::cloneTAKPacketData(meshtastic_TAKPacket *
         clone.payload_variant.chat = {0};
     } else if (t->which_payload_variant == meshtastic_TAKPacket_detail_tag) {
         clone.which_payload_variant = meshtastic_TAKPacket_detail_tag;
-        clone.payload_variant.detail.size = t->payload_variant.detail.size;
-        memcpy(clone.payload_variant.detail.bytes, t->payload_variant.detail.bytes, t->payload_variant.detail.size);
+        size_t detailSize = t->payload_variant.detail.size;
+        if (detailSize > sizeof(clone.payload_variant.detail.bytes)) {
+            detailSize = sizeof(clone.payload_variant.detail.bytes);
+        }
+        clone.payload_variant.detail.size = detailSize;
+        memcpy(clone.payload_variant.detail.bytes, t->payload_variant.detail.bytes, detailSize);
     }
 
     return clone;
@@ -198,7 +202,7 @@ void AtakPluginModule::alterReceivedProtobuf(meshtastic_MeshPacket &mp, meshtast
         }
         auto decompressedCopy = packetPool.allocCopy(mp);
         decompressedCopy->decoded.payload.size =
-            pb_encode_to_bytes(decompressedCopy->decoded.payload.bytes, sizeof(decompressedCopy->decoded.payload),
+            pb_encode_to_bytes(decompressedCopy->decoded.payload.bytes, sizeof(decompressedCopy->decoded.payload.bytes),
                                meshtastic_TAKPacket_fields, &uncompressed);
 
         service->sendToPhone(decompressedCopy);
